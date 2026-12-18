@@ -164,6 +164,8 @@ pub struct App {
     taskbar_created: u32,
     visible: bool,
     stale: bool,
+    /// A refresh after index changes is scheduled.
+    refresh_armed: bool,
     edit_brush: windows_sys::Win32::Graphics::Gdi::HBRUSH,
     pub update: Option<crate::update::UpdateCheckResult>,
     menus: menu::Dynamic,
@@ -467,6 +469,20 @@ impl App {
         }
         self.invalidate_bar();
         self.search();
+    }
+
+    /// The sort (header arrow) without searching: at start, before the window shows.
+    fn show_sort(&mut self, key: SortKey, desc: bool) {
+        self.settings.sort = key;
+        self.settings.sort_desc = desc;
+        let col = match key {
+            SortKey::Name => 0,
+            SortKey::Path => 1,
+            SortKey::Size => 2,
+            SortKey::Mtime => 3,
+            _ => -1,
+        };
+        list::set_sort_arrow(self.list, col, desc);
     }
 
     fn set_sort(&mut self, key: SortKey, desc: bool) {
@@ -1296,6 +1312,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
                 TIMER_RESEARCH => {
                     unsafe { KillTimer(hwnd, TIMER_RESEARCH) };
                     with_app(|a| {
+                        a.refresh_armed = false;
                         if a.visible {
                             a.search();
                         } else {
@@ -1342,10 +1359,18 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         }
         WM_ENGINE => {
             with_app(|a| {
-                unsafe {
-                    SetTimer(hwnd, TIMER_RESEARCH, 250, None);
-                    SetTimer(hwnd, TIMER_STATUS, 1000, None);
+                // The index changed: show it, but never spend more than about 2.5% of the time re-searching (a
+                // search costing 20 ms waits 800 ms), and only every few seconds while the window is in the back.
+                if a.visible && !a.refresh_armed {
+                    let took = a.results.took.as_millis() as u32;
+                    let front = unsafe { GetForegroundWindow() } == a.hwnd;
+                    let delay = if front { (took * 40).clamp(500, 3000) } else { 3000 };
+                    a.refresh_armed = true;
+                    unsafe { SetTimer(hwnd, TIMER_RESEARCH, delay, None) };
+                } else if !a.visible {
+                    a.stale = true;
                 }
+                unsafe { SetTimer(hwnd, TIMER_STATUS, 1000, None) };
                 a.invalidate_status();
             });
             Some(0)
@@ -1660,6 +1685,7 @@ pub fn run(start: Start) -> i32 {
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         visible: false,
         stale: true,
+        refresh_armed: false,
         edit_brush,
         update: None,
         menus,
@@ -1668,7 +1694,7 @@ pub fn run(start: Start) -> i32 {
     with_app(|a| {
         a.layout();
         let (key, desc) = (a.settings.sort, a.settings.sort_desc);
-        a.set_sort(key, desc);
+        a.show_sort(key, desc);
         a.tray = tray::add(hwnd, "SearchForm");
         if !a.tray {
             unsafe { SetTimer(hwnd, TIMER_TRAY, 2000, None) };

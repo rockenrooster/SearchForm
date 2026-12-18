@@ -12,7 +12,6 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use rayon::prelude::*;
 
 use crate::fs::journal::{Journal, JournalError};
 use crate::fs::scan::{self, Tree};
@@ -179,6 +178,7 @@ impl Engine {
         let h = std::thread::Builder::new()
             .name("updater".into())
             .spawn(move || {
+                win::background_thread();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| updater(e2.clone(), rx, opts))).is_err() {
                     win::log("the index updater stopped after a panic");
                 }
@@ -263,7 +263,7 @@ fn is_excluded(exclude: &[String], path: &[u8]) -> bool {
 fn read_volume(volume: &str, part: Option<&str>, walk_path: &str, exclude: &[String], progress: &AtomicU64, stop: &AtomicBool) -> (Tree, Method) {
     // The MFT: directly when this process may open the volume (administrator), else through the service.
     let scan = match mft::VolumeDevice::open(volume) {
-        Ok(dev) => Some(mft::read(&dev, &|n| progress.store(n, Ordering::Relaxed))),
+        Ok(dev) => Some(win::background_pool().install(|| mft::read(&dev, &|n| progress.store(n, Ordering::Relaxed)))),
         Err(_) => match mft::read_via_service(volume) {
             Err(e) if e.raw_os_error() == Some(2) => None, // no service
             r => Some(r),
@@ -300,11 +300,12 @@ fn read_volume(volume: &str, part: Option<&str>, walk_path: &str, exclude: &[Str
             !rest.contains(&b'\\') && rest.len() > 9 && rest[..9].eq_ignore_ascii_case(b"PoolPart.")
         })
     };
-    let t = scan::walk(walk_path.as_bytes(), 8, stop, progress, &skip);
+    let t = scan::walk(walk_path.as_bytes(), 4, stop, progress, &skip);
     (t, Method::Folders)
 }
 
 fn index_root(eng: Arc<Engine>, plan: Plan, exclude: Vec<String>) {
+    win::background_thread();
     let progress = Arc::new(AtomicU64::new(0));
     eng.progress.lock().unwrap_or_else(|p| p.into_inner()).insert(plan.path.clone(), progress.clone());
     (eng.notify)();
@@ -320,26 +321,33 @@ fn index_root(eng: Arc<Engine>, plan: Plan, exclude: Vec<String>) {
     let t = Instant::now();
     let (tree, method) = if plan.pool() {
         // Members are separate disks: read them at the same time, then join their trees.
-        let parts: Vec<(Tree, Method)> = plan
-            .members
-            .par_iter()
-            .map(|m| {
-                let (mut t, method) = read_volume(&m.volume, Some(&m.part), &m.path(), &[], &progress, &eng.stop);
-                // DrivePool's own bookkeeping folder in each pool part never shows in the pool.
-                if let Some(top) = t.listings.first_mut() {
-                    let names = &top.names;
-                    top.items.retain(|it| !names[it.name_start as usize..(it.name_start + it.name_len) as usize].eq_ignore_ascii_case(b".covefs"));
-                }
-                (t, method)
-            })
-            .collect();
+        let parts: Vec<(Tree, Method)> = std::thread::scope(|sc| {
+            let handles: Vec<_> = plan
+                .members
+                .iter()
+                .map(|m| {
+                    let (progress, stop) = (&progress, &eng.stop);
+                    sc.spawn(move || {
+                        win::background_thread();
+                        let (mut t, method) = read_volume(&m.volume, Some(&m.part), &m.path(), &[], progress, stop);
+                        // DrivePool's own bookkeeping folder in each pool part never shows in the pool.
+                        if let Some(top) = t.listings.first_mut() {
+                            let names = &top.names;
+                            top.items.retain(|it| !names[it.name_start as usize..(it.name_start + it.name_len) as usize].eq_ignore_ascii_case(b".covefs"));
+                        }
+                        (t, method)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or((Tree::default(), Method::Folders))).collect()
+        });
         let method = if parts.iter().all(|p| p.1 == Method::Mft) { Method::Mft } else { Method::Folders };
         (scan::merge(parts.into_iter().map(|p| p.0).collect()), method)
     } else if let Some(vol) = &plan.volume {
         read_volume(vol, None, &plan.path, &exclude, &progress, &eng.stop)
     } else {
         let skip = |p: &[u8]| is_excluded(&exclude, p);
-        (scan::walk(plan.path.as_bytes(), 8, &eng.stop, &progress, &skip), Method::Folders)
+        (scan::walk(plan.path.as_bytes(), 4, &eng.stop, &progress, &skip), Method::Folders)
     };
     win::log(&format!(
         "indexed {} ({} entries, {:?}, {} folders unreadable) in {:.1?}",
@@ -356,6 +364,7 @@ fn index_root(eng: Arc<Engine>, plan: Plan, exclude: Vec<String>) {
 
 /// Follows one journal and reports changed folders (full paths under `root`).
 fn watch_journal(eng: Arc<Engine>, root: String, volume: String, prefix: String, start: Option<(u64, i64)>) {
+    win::background_thread();
     let mut start = start;
     while !eng.stop.load(Ordering::Relaxed) {
         let mut j = match Journal::open(&volume) {
@@ -419,6 +428,7 @@ fn watch_journal(eng: Arc<Engine>, root: String, volume: String, prefix: String,
 }
 
 fn watch_tree(eng: Arc<Engine>, root: String) {
+    win::background_thread();
     while !eng.stop.load(Ordering::Relaxed) {
         let e2 = eng.clone();
         let r2 = root.clone();
@@ -506,7 +516,7 @@ fn rescan_folder(eng: &Engine, path: &str, exclude: &[String]) {
         }
         let tree = scan::descend(&it.meta).then(|| {
             let skip = |p: &[u8]| is_excluded(exclude, p);
-            scan::walk(&child, 4, &eng.stop, &AtomicU64::new(0), &skip)
+            scan::walk(&child, 2, &eng.stop, &AtomicU64::new(0), &skip)
         });
         adds.push((name.to_vec(), it.meta, tree));
     }
@@ -540,42 +550,48 @@ fn rescan_folder(eng: &Engine, path: &str, exclude: &[String]) {
 
 /// Rebuilds the presorted orders when many entries are waiting to be sorted per query (or, with `force`, when any
 /// are: after a quiet spell, or a root was read).
-/// Folds what just changed into the orders searches use (a few milliseconds each), so a search that wants
-/// everything gets the order itself rather than a merge.
-fn fold_used_orders(eng: &Engine) {
-    let keys: Vec<sort::SortKey> = {
+/// Keeps the presorted orders current: folds what changed into them (one pass each, no full sort), or builds an
+/// order that doesn't exist yet. With `all`, every order (a root was just read); else only those searched with in
+/// the last ten minutes: an unused order just collects marks, which a search sorts in (and the next fold clears).
+fn maintain_orders(eng: &Engine, all: bool, stale_for_long: bool) {
+    let keys: Vec<sort::SortKey> = if all {
+        sort::PRESORTED.to_vec()
+    } else {
         let used = eng.used.lock().unwrap_or_else(|p| p.into_inner());
         sort::PRESORTED.iter().copied().filter(|k| used.get(k).is_some_and(|t| t.elapsed() < Duration::from_secs(600))).collect()
     };
-    if keys.is_empty() {
+    let t = Instant::now();
+    let done: Vec<(sort::SortKey, sort::Order)> = win::background_pool().install(|| {
+        let idx = eng.index.read().unwrap_or_else(|p| p.into_inner());
+        let n = idx.len();
+        let mut out = Vec::new();
+        for k in keys {
+            match idx.sorts.get(k) {
+                None => out.extend(sort::build(&idx, &[k])),
+                Some(_) => match idx.sorts.backlog_of(k, n) {
+                    0 => {}
+                    // A few thousand changes cost a search a few milliseconds to sort in: not worth a fold yet.
+                    b if !all && b < 5000 && !stale_for_long => {}
+                    // Most of it new (a root was just read): sorting it all beats placing each one.
+                    b if b > n / 8 => out.extend(sort::build(&idx, &[k])),
+                    _ => out.extend(sort::fold(&idx, k).map(|o| (k, o))),
+                },
+            }
+        }
+        out
+    });
+    if done.is_empty() {
         return;
     }
-    let folded: Vec<(sort::SortKey, sort::Order)> = {
-        let idx = eng.index.read().unwrap_or_else(|p| p.into_inner());
-        keys.into_iter().filter_map(|k| sort::fold(&idx, k).map(|o| (k, o))).collect()
-    };
-    eng.index.write().unwrap_or_else(|p| p.into_inner()).sorts.install(folded);
-}
-
-fn rebuild_orders_if_needed(eng: &Engine, force: bool) {
-    let (backlog, n) = {
-        let idx = eng.index.read().unwrap_or_else(|p| p.into_inner());
-        (idx.sorts.backlog(idx.len()), idx.len())
-    };
-    if backlog == 0 || (!force && backlog < 20_000.max(n / 1000)) {
-        return;
-    }
-    let built = {
-        let idx = eng.index.read().unwrap_or_else(|p| p.into_inner());
-        sort::build(&idx, &sort::PRESORTED)
-    };
-    eng.index.write().unwrap_or_else(|p| p.into_inner()).sorts.install(built);
+    let count = done.len();
+    eng.index.write().unwrap_or_else(|p| p.into_inner()).sorts.install(done);
     if std::env::var_os("SEARCHFORM_TRACE_MEM").is_some() {
-        win::log(&format!("orders rebuilt (backlog {backlog}); {} MB", win::private_mb()));
+        win::log(&format!("{count} orders kept current in {:.1?}; {} MB", t.elapsed(), win::private_mb()));
     }
 }
 
 fn save(eng: &Engine) -> u64 {
+    maintain_orders(eng, true, true);
     let idx = eng.index.read().unwrap_or_else(|p| p.into_inner());
     let t = Instant::now();
     match store::save(&idx, &eng.db) {
@@ -590,10 +606,15 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, mut opts: Options) {
     let t = Instant::now();
     match store::load(&eng.db) {
         Ok(mut idx) => {
-            if idx.live < idx.len() {
+            // Dead entries out only when they are many (compacting renumbers, but keeps the saved orders).
+            if idx.live + idx.len() / 10 < idx.len() {
                 idx.compact();
             }
-            idx.sorts.install(sort::build(&idx, &sort::PRESORTED));
+            let missing: Vec<sort::SortKey> = sort::PRESORTED.iter().copied().filter(|k| idx.sorts.get(*k).is_none()).collect();
+            if !missing.is_empty() {
+                let built = win::background_pool().install(|| sort::build(&idx, &missing));
+                idx.sorts.install(built);
+            }
             idx.epoch += 1;
             win::log(&format!("loaded the index ({} entries) in {:.1?}; {} MB", idx.live, t.elapsed(), win::private_mb()));
             *eng.index.write().unwrap_or_else(|p| p.into_inner()) = idx;
@@ -616,6 +637,7 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, mut opts: Options) {
     let mut saved_changes = eng.index.read().unwrap_or_else(|p| p.into_inner()).changes;
     let mut last_save = Instant::now();
     let mut last_orders = Instant::now();
+    let mut last_fold = Instant::now();
     loop {
         let job = rx.recv_timeout(Duration::from_millis(100));
         match job {
@@ -655,7 +677,7 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, mut opts: Options) {
                     s.methods.retain(|m| m.0 != plan.path);
                     s.methods.push((plan.path.clone(), method));
                 });
-                rebuild_orders_if_needed(&eng, true);
+                maintain_orders(&eng, true, true);
                 (eng.notify)();
                 if running.is_empty() {
                     saved_changes = save(&eng);
@@ -706,24 +728,27 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, mut opts: Options) {
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
-        // Changed folders: after a quiet moment, or every second while changes keep coming.
+        // Changed folders: after a quiet moment, or every second while changes keep coming. When nobody has
+        // searched for a minute, every five seconds: a folder that keeps changing is then listed once, not ten times.
+        let idle = eng.used.lock().unwrap_or_else(|p| p.into_inner()).values().all(|t| t.elapsed() > Duration::from_secs(60));
+        let (quiet, most) = if idle { (Duration::from_secs(2), Duration::from_secs(5)) } else { (Duration::from_millis(200), Duration::from_secs(1)) };
         if let Some(first) = first_pending {
-            if last_event.elapsed() > Duration::from_millis(200) || first.elapsed() > Duration::from_secs(1) {
+            if last_event.elapsed() > quiet || first.elapsed() > most {
                 apply_pending(&eng, &mut pending, &mut positions, &opts.exclude);
-                fold_used_orders(&eng);
                 first_pending = None;
                 (eng.notify)();
             }
         }
-        if first_pending.is_none() && last_event.elapsed() > Duration::from_secs(2) {
-            rebuild_orders_if_needed(&eng, false);
-        }
-        // Folded in now and then, so the per-query sorting of what changed since never grows large.
-        if last_orders.elapsed() > Duration::from_secs(120) && first_pending.is_none() {
-            rebuild_orders_if_needed(&eng, true);
+        // Orders in use: folded when many changes wait, or every 30 seconds; looked at every two seconds.
+        if last_orders.elapsed() > Duration::from_secs(2) {
+            let long = last_fold.elapsed() > Duration::from_secs(30);
+            maintain_orders(&eng, false, long);
+            if long {
+                last_fold = Instant::now();
+            }
             last_orders = Instant::now();
         }
-        if last_save.elapsed() > Duration::from_secs(15 * 60) && running.is_empty() {
+        if last_save.elapsed() > Duration::from_secs(2 * 3600) && running.is_empty() {
             let changes = eng.index.read().unwrap_or_else(|p| p.into_inner()).changes;
             if changes != saved_changes {
                 saved_changes = save(&eng);

@@ -387,6 +387,8 @@ impl Index {
         }
         let mut roots = std::mem::take(&mut self.roots);
         roots.retain(|r| self.alive.get(r.entry as usize));
+        // Old id to new id, to carry the sort orders over (their order doesn't change, only the numbers).
+        let mut map = vec![NONE; self.len()];
         let mut kids: Vec<u32> = Vec::new();
         for root in &mut roots {
             // Depth-first, children sorted by name; the stack holds (old id, new parent).
@@ -394,6 +396,7 @@ impl Index {
             while let Some((old, new_parent)) = stack.pop() {
                 let o = old as usize;
                 let e = out.push_raw(new_parent, self.name(old), self.meta(old));
+                map[o] = e;
                 out.size[e as usize] = self.size[o];
                 if new_parent == NONE {
                     root.entry = e;
@@ -418,7 +421,19 @@ impl Index {
         out.roots = roots;
         out.changes = self.changes + 1;
         out.epoch = self.epoch + 1;
-        out.sorts = Sorts::path_ordered(out.len());
+        let n = out.len();
+        let mut kept = Vec::new();
+        for key in [sort::SortKey::Name, sort::SortKey::Size, sort::SortKey::Mtime] {
+            // A clean order stays sorted under the new numbers (but for ties, which go by id); one with new or
+            // changed entries is built again.
+            if let Some(o) = self.sorts.get(key).filter(|o| o.upto as usize == self.len() && !o.stale.any()) {
+                let mut ids: Vec<u32> = o.ids.iter().map(|&e| map[e as usize]).filter(|&e| e != NONE).collect();
+                sort::fix_ties(&out, &mut ids, key);
+                kept.push((key, sort::Order { ids: std::sync::Arc::new(ids), upto: n as u32, stale: Bits::new(n) }));
+            }
+        }
+        out.sorts = Sorts::path_ordered(n);
+        out.sorts.install(kept);
         *self = out;
     }
 }

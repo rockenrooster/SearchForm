@@ -71,6 +71,28 @@ fn local_now() -> SYSTEMTIME {
     }
 }
 
+/// Lowest CPU, I/O and memory priority for the calling thread (background work: loading, sorting, indexing),
+/// whatever the process's own priority is.
+pub fn background_thread() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+    // SAFETY: the pseudo-handle of the calling thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+}
+
+/// Two low-priority threads for background parallel work (keeping sort orders, parsing an MFT), so it never
+/// takes every core of a PC someone is using. Searches use the full pool: they are short and asked for.
+pub fn background_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .thread_name(|i| format!("background {i}"))
+            .start_handler(|_| background_thread())
+            .build()
+            .expect("background pool")
+    })
+}
+
 /// This process's private memory (commit), in MB.
 pub fn private_mb() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};

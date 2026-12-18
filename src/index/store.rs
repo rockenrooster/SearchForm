@@ -8,10 +8,14 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
+use std::sync::Arc;
+
+use super::sort::{Order, PRESORTED};
 use super::{Bits, Index, NONE, Root, Source, Sorts};
 
 const MAGIC: &[u8; 8] = b"SFINDEX\x01";
-const FORMAT: u32 = 1;
+/// 2: the presorted orders are saved too (1 had none: they were sorted at every start).
+const FORMAT: u32 = 2;
 const END: &[u8; 8] = b"SFEND\x00\x00\x01";
 
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
@@ -90,6 +94,17 @@ pub fn save(idx: &Index, path: &Path) -> io::Result<()> {
         w.write_all(bytes_of(&idx.ctime))?;
         w.write_all(bytes_of(&idx.attr))?;
         w.write_all(bytes_of(idx.alive.words()))?;
+        // Clean orders only (the engine folds them before saving); a missing one is built after loading.
+        for key in PRESORTED {
+            match idx.sorts.get(key).filter(|o| o.upto as usize == n && !o.stale.any()) {
+                Some(o) => {
+                    w.write_all(&[1])?;
+                    w.write_all(&(o.ids.len() as u64).to_le_bytes())?;
+                    w.write_all(bytes_of(&o.ids))?;
+                }
+                None => w.write_all(&[0])?,
+            }
+        }
         w.write_all(END)?;
         w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     }
@@ -100,7 +115,8 @@ pub fn load(path: &Path) -> io::Result<Index> {
     let mut r = BufReader::with_capacity(4 << 20, File::open(path)?);
     let mut magic = [0; 8];
     r.read_exact(&mut magic)?;
-    if &magic != MAGIC || get_u32(&mut r)? != FORMAT {
+    let format = if &magic == MAGIC { get_u32(&mut r)? } else { 0 };
+    if !(1..=FORMAT).contains(&format) {
         return Err(bad("not a SearchForm index of this version"));
     }
     let n = get_u64(&mut r)? as usize;
@@ -137,6 +153,24 @@ pub fn load(path: &Path) -> io::Result<Index> {
     let ctime: Vec<u64> = read_column(&mut r, n)?;
     let attr: Vec<u32> = read_column(&mut r, n)?;
     let words: Vec<u64> = read_column(&mut r, n.div_ceil(64))?;
+    let mut orders = Vec::new();
+    if format >= 2 {
+        for key in PRESORTED {
+            let mut present = [0u8];
+            r.read_exact(&mut present)?;
+            if present[0] == 1 {
+                let len = get_u64(&mut r)? as usize;
+                if len > n {
+                    return Err(bad("order too long"));
+                }
+                let ids: Vec<u32> = read_column(&mut r, len)?;
+                if ids.iter().any(|&e| e as usize >= n) {
+                    return Err(bad("order out of range"));
+                }
+                orders.push((key, Order { ids: Arc::new(ids), upto: n as u32, stale: Bits::new(n) }));
+            }
+        }
+    }
     let mut end = [0; 8];
     r.read_exact(&mut end)?;
     if &end != END {
@@ -186,6 +220,7 @@ pub fn load(path: &Path) -> io::Result<Index> {
             }
         }
     }
+    idx.sorts.install(orders);
     Ok(idx)
 }
 
@@ -215,5 +250,29 @@ mod tests {
         let mut kids: Vec<u32> = y.children(y.lookup(r"C:\Windows").unwrap()).collect();
         kids.sort();
         assert_eq!(kids.len(), 1);
+    }
+
+    #[test]
+    fn orders_survive_saving_and_compaction() {
+        use crate::index::sort::{self, SortKey};
+        let mut x = sample();
+        let gone = x.lookup(r"C:\Windows\win.ini").unwrap();
+        x.kill(gone);
+        x.sorts.install(sort::build(&x, &sort::PRESORTED));
+        let path = std::env::temp_dir().join(format!("sf-store-orders-{}.db", std::process::id()));
+        save(&x, &path).unwrap();
+        let mut y = load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        for key in sort::PRESORTED {
+            assert_eq!(y.sorts.get(key).unwrap().ids, x.sorts.get(key).unwrap().ids, "{key:?} loaded");
+        }
+        y.compact();
+        let all = Bits::ones(y.len());
+        for key in sort::PRESORTED {
+            let mut slow: Vec<u32> = all.iter().map(|e| e as u32).collect();
+            sort::sort_ids(&y, &mut slow, key);
+            assert_eq!(*y.sorts.get(key).expect("kept through compaction").ids, slow, "{key:?} compacted");
+        }
+        assert_eq!(y.path(y.sorts.get(SortKey::Name).unwrap().ids[0]), r"C:\Users\a.TXT");
     }
 }

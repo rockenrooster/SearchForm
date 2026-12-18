@@ -109,13 +109,9 @@ impl Sorts {
         }
     }
 
-    /// How many entries a query has to sort by itself for the worst order (new plus stale).
-    pub fn backlog(&self, n: usize) -> usize {
-        [&self.name, &self.path, &self.size, &self.mtime]
-            .iter()
-            .map(|o| n - (o.upto as usize).min(n) + o.stale.count())
-            .max()
-            .unwrap_or(n)
+    /// How many entries a query sorts by itself for this order (new plus stale); 0 when the order is clean.
+    pub fn backlog_of(&self, key: SortKey, n: usize) -> usize {
+        self.get(key).map_or(0, |o| n - (o.upto as usize).min(n) + o.stale.count())
     }
 
     /// Puts orders built by [`build`] or [`fold`] in place. Only the updater changes the index, and it builds
@@ -221,6 +217,29 @@ fn cmp_by(idx: &Index, key: SortKey, a: u32, b: u32) -> Ordering {
             path_key(idx, b, &mut kb);
             ka.cmp(&kb).then_with(tie)
         }
+    }
+}
+
+/// After renumbering (compaction), entries with equal keys must be in id order again (ties go by id): sorts each
+/// run of equal keys by id, leaving the rest as it is.
+pub fn fix_ties(idx: &Index, ids: &mut [u32], key: SortKey) {
+    let same = |a: u32, b: u32| match key {
+        SortKey::Name => idx.name(a) == idx.name(b),
+        SortKey::Size => idx.size[a as usize] == idx.size[b as usize],
+        SortKey::Mtime => idx.mtime[a as usize] == idx.mtime[b as usize],
+        SortKey::Ctime => idx.ctime[a as usize] == idx.ctime[b as usize],
+        SortKey::Path | SortKey::Ext => false,
+    };
+    let mut i = 0;
+    while i < ids.len() {
+        let mut j = i + 1;
+        while j < ids.len() && same(ids[i], ids[j]) {
+            j += 1;
+        }
+        if j - i > 1 {
+            ids[i..j].sort_unstable();
+        }
+        i = j;
     }
 }
 
