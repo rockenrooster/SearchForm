@@ -247,18 +247,21 @@ mod tests {
     /// A file made in a temp folder shows up in C:'s journal as a change to that folder.
     #[test]
     fn sees_a_new_file() {
-        let mut j = match Journal::open("C:\\") {
+        let dir = std::env::temp_dir().join(format!("sf-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The long path on its own volume (a TEMP like C:\Users\RUNNER~1\... is an 8.3 name; the journal gives long ones).
+        let want = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_ascii_lowercase();
+        let drive = want.trim_start_matches(r"\\?\").get(..2).unwrap_or("c:").to_string();
+        let mut j = match Journal::open(&format!("{drive}\\")) {
             Ok(j) => j,
             Err(e) => {
-                eprintln!("no journal on C: ({e:?}): skipped");
+                eprintln!("no journal on {drive} ({e:?}): skipped");
+                let _ = std::fs::remove_dir_all(&dir);
                 return;
             }
         };
         let start = j.next_usn;
-        let dir = std::env::temp_dir().join(format!("sf-journal-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("hello.txt"), b"x").unwrap();
-        let want = dir.to_string_lossy().to_ascii_lowercase();
         let mut from = start;
         let mut found = false;
         for _ in 0..50 {
