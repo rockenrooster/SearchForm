@@ -65,6 +65,7 @@ Needs Windows 10 (version 1809) or later, 64-bit.
 | `parent:c:\windows` | directly in that folder |
 | `startwith:read`, `endwith:.log`, `wfn:desktop.ini` | name starts with, ends with, is |
 | `len:>100`, `depth:2`, `empty:`, `root:` | name length, folder depth, empty folders, drives |
+| `dupe:`, `sizedupe:` | entries whose name (or size) another result shares: `ext:mp3 dupe:` finds duplicated songs |
 | `file:`, `folder:` | files only, folders only |
 | `audio:`, `video:`, `pic:`, `doc:`, `zip:`, `exe:` | kinds of files (also the filter button) |
 | `case:`, `path:`, `ww:`, `regex:` | match case, full path, whole words, regular expression for one term (also `case:<a\|b>`) |

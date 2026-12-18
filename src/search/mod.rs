@@ -6,7 +6,7 @@
 //! - A term with `\` matches the full path.
 //! - Modifiers: `case:` `nocase:` `path:` `nopath:` `ww:` `wfn:` `regex:` `file:` `folder:` (also before a group).
 //! - Functions: `ext:` `size:` `dm:` `dc:` `attrib:` `parent:` `len:` `depth:` `startwith:` `endwith:` `empty:`
-//!   `root:`, and the macros `audio:` `zip:` `doc:` `exe:` `pic:` `video:`.
+//!   `root:` `dupe:` `sizedupe:`, and the macros `audio:` `zip:` `doc:` `exe:` `pic:` `video:`.
 
 pub mod eval;
 pub mod simd;
@@ -49,6 +49,15 @@ impl Text {
     }
 }
 
+/// What makes entries duplicates of each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dupe {
+    /// The same name (case-insensitively).
+    Name,
+    /// The same size (files that aren't empty).
+    Size,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DateField {
     Modified,
@@ -77,6 +86,8 @@ pub enum Leaf {
     /// Folders with nothing in them.
     Empty,
     Root,
+    /// Entries sharing a name or size with another result of the same search.
+    Dupe(Dupe),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -388,6 +399,9 @@ fn interpret(text: &str, mods: Mods) -> Result<Node, String> {
         "startwith" | "startswith" => Ok(kind_node(v, TextKind::StartsWith, m)),
         "endwith" | "endswith" => Ok(kind_node(v, TextKind::EndsWith, m)),
         "empty" => leaf(Leaf::Empty),
+        "dupe" | "namedupe" if v.is_empty() || v.eq_ignore_ascii_case("name") => leaf(Leaf::Dupe(Dupe::Name)),
+        "dupe" if v.eq_ignore_ascii_case("size") => leaf(Leaf::Dupe(Dupe::Size)),
+        "sizedupe" => leaf(Leaf::Dupe(Dupe::Size)),
         "root" => leaf(Leaf::Root),
         _ => Ok(text_node(text.to_string(), mods)),
     }
@@ -441,6 +455,9 @@ mod tests {
         assert_eq!(p("ext:jpg;PNG"), Node::Leaf(Leaf::Ext(vec!["jpg".into(), "png".into()])));
         assert_eq!(p("size:>1kb"), Node::Leaf(Leaf::Size(1025, u64::MAX)));
         assert_eq!(p("attrib:H!S"), Node::Leaf(Leaf::Attr(0x2, 0x4)));
+        assert_eq!(p("dupe:"), Node::Leaf(Leaf::Dupe(Dupe::Name)));
+        assert_eq!(p("sizedupe:"), Node::Leaf(Leaf::Dupe(Dupe::Size)));
+        assert_eq!(p("dupe:size"), Node::Leaf(Leaf::Dupe(Dupe::Size)));
         assert_eq!(p(r"parent:C:\Windows\"), Node::Leaf(Leaf::Parent(r"C:\Windows".into())));
         assert_eq!(p("c:\\windows"), t("c:\\windows"));
         assert_eq!(p("http://x"), t("http://x"));

@@ -14,7 +14,8 @@ use rayon::prelude::*;
 use regex::bytes::{Regex, RegexBuilder};
 
 use super::simd::Needle;
-use super::{DateField, Leaf, Node, Text, TextKind};
+use super::{DateField, Dupe, Leaf, Node, Text, TextKind};
+use crate::index::sort::{self, SortKey};
 use crate::index::{ATTR_DIR, Bits, Index, NONE};
 
 /// Entries per parallel chunk (a multiple of 64).
@@ -51,6 +52,9 @@ enum Test {
     Depth(u64, u64),
     Empty,
     Root,
+    /// Duplicates: found over a whole result set at once (the AND they are in, else everything), never per entry;
+    /// inside OR or NOT they are the duplicates among all entries, worked out once.
+    Dupe(Dupe, std::sync::OnceLock<Bits>),
 }
 
 enum Compiled {
@@ -90,6 +94,7 @@ fn compile(idx: &Index, node: &Node) -> Result<Compiled, String> {
                 &Leaf::Depth(lo, hi) => (Test::Depth(lo, hi), 3),
                 Leaf::Empty => (Test::Empty, 1),
                 Leaf::Root => (Test::Root, 0),
+                &Leaf::Dupe(d) => (Test::Dupe(d, std::sync::OnceLock::new()), 50),
             };
             Compiled::Leaf(test, cost)
         }
@@ -257,7 +262,44 @@ fn test(idx: &Index, t: &Test, e: usize, buf: &mut Vec<u8>) -> bool {
         &Test::Depth(lo, hi) => (lo..=hi).contains(&(idx.depth(e as u32) as u64)),
         Test::Empty => idx.attr[e] & ATTR_DIR != 0 && idx.first_child[e] == NONE,
         Test::Root => idx.parent[e] == NONE,
+        Test::Dupe(d, all) => all.get_or_init(|| dupes_within(idx, &idx.alive, *d)).get(e),
     }
+}
+
+/// The entries of `hits` that share their name (or size) with another entry of `hits`: equal keys sit next to
+/// each other in the key's order, so one pass over the hits in that order finds them.
+pub fn dupes_within(idx: &Index, hits: &Bits, d: Dupe) -> Bits {
+    let mut out = Bits::new(idx.len());
+    let (key, same): (SortKey, &dyn Fn(u32, u32) -> bool) = match d {
+        Dupe::Name => (SortKey::Name, &|a, b| crate::index::eq_fold(idx.name(a), idx.name(b))),
+        Dupe::Size => (SortKey::Size, &|a, b| idx.size[a as usize] == idx.size[b as usize]),
+    };
+    let mut hits = hits.clone();
+    hits.and(&idx.alive);
+    if d == Dupe::Size {
+        // Files only, and not the empty ones (every empty file has the same size).
+        for e in hits.iter().collect::<Vec<_>>() {
+            if idx.attr[e] & ATTR_DIR != 0 || idx.size[e] == 0 {
+                hits.clear(e);
+            }
+        }
+    }
+    let ids = sort::ordered(idx, &hits, key, false);
+    let mut i = 0;
+    while i < ids.len() {
+        let first = ids.get(i).unwrap();
+        let mut j = i + 1;
+        while j < ids.len() && same(first, ids.get(j).unwrap()) {
+            j += 1;
+        }
+        if j - i > 1 {
+            for k in i..j {
+                out.set(ids.get(k).unwrap() as usize);
+            }
+        }
+        i = j;
+    }
+    out
 }
 
 fn one(idx: &Index, c: &Compiled, e: usize, buf: &mut Vec<u8>) -> bool {
@@ -310,6 +352,9 @@ fn bulk(idx: &Index, c: &Compiled) -> Bits {
             // The cheapest term over everything; the rest over what is left, entry by entry once that is few.
             let mut order: Vec<&Compiled> = items.iter().collect();
             order.sort_by_key(|c| cost(c));
+            // Duplicates are looked for among what the other terms leave.
+            let dupes: Vec<Dupe> = order.iter().filter_map(|c| if let Compiled::Leaf(Test::Dupe(d, _), _) = c { Some(*d) } else { None }).collect();
+            order.retain(|c| !matches!(c, Compiled::Leaf(Test::Dupe(..), _)));
             let mut acc: Option<Bits> = None;
             for it in order {
                 match &mut acc {
@@ -327,7 +372,11 @@ fn bulk(idx: &Index, c: &Compiled) -> Bits {
                     }
                 }
             }
-            acc.unwrap_or_else(|| Bits::ones(n))
+            let mut acc = acc.unwrap_or_else(|| Bits::ones(n));
+            for d in dupes {
+                acc = dupes_within(idx, &acc, d);
+            }
+            acc
         }
     }
 }
@@ -354,6 +403,7 @@ fn bulk_test(idx: &Index, t: &Test) -> Bits {
             }
             b
         }
+        &Test::Dupe(d, _) => dupes_within(idx, &Bits::ones(n), d),
         other => par_bits(n, |e| test(idx, other, e, &mut Vec::new())),
     }
 }
@@ -565,6 +615,19 @@ mod tests {
         assert_eq!(find(&x, "depth:3"), vec![r"C:\Windows\System32\notepad.exe"]);
         assert_eq!(find(&x, "len:<=5"), vec!["C:", r"C:\Users", r"C:\Users\a.TXT", "D:", r"D:\Music"]);
         assert_eq!(find(&x, "").len(), 10);
+    }
+
+    #[test]
+    fn duplicates() {
+        let mut x = sample();
+        let users = x.lookup(r"C:\Users").unwrap();
+        x.push(users, b"WIN.INI", meta_file(10, 4));
+        x.push(users, b"other.bin", meta_file(1000, 4));
+        assert_eq!(find(&x, "dupe:"), vec![r"C:\Users\WIN.INI", r"C:\Windows\win.ini"]);
+        assert_eq!(find(&x, "dupe: users"), Vec::<String>::new(), "a duplicate needs a twin among the results");
+        assert_eq!(find(&x, "sizedupe:"), vec![r"C:\Users\WIN.INI", r"C:\Users\a.TXT", r"C:\Users\other.bin", r"C:\Windows\win.ini"]);
+        assert_eq!(find(&x, "sizedupe: ext:ini"), vec![r"C:\Users\WIN.INI", r"C:\Windows\win.ini"]);
+        assert_eq!(find(&x, "dupe:|song"), vec![r"C:\Users\WIN.INI", r"C:\Windows\win.ini", r"D:\Music\song.mp3"]);
     }
 
     #[test]

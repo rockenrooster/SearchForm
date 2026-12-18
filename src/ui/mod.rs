@@ -959,6 +959,7 @@ fn help(hwnd: HWND) {
          ext:jpg;png   size:>100mb   size:1mb..2mb   size:huge\n\
          dm:today   dm:lastweek   dm:2024   dm:>2024-05-01   dc:thisyear\n\
          attrib:H   parent:c:\\windows   len:>50   depth:2   empty:   root:\n\
+         dupe:   sizedupe:   (duplicate names or sizes among the results)\n\
          startwith:abc   endwith:.log\n\
          audio:  video:  pic:  doc:  zip:  exe:\n\n\
          Enter opens, Ctrl+Enter opens the folder, Ctrl+Shift+C copies the path,\n\
