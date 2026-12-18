@@ -31,6 +31,8 @@ pub struct Item {
     pub meta: Meta,
     /// For a folder that was walked: the job (listing) holding its entries.
     pub child: u32,
+    /// A junction or symbolic link (see [`is_link`]): listed, not walked into.
+    pub link: bool,
 }
 
 impl Listing {
@@ -120,6 +122,8 @@ pub fn list_dir(path: &[u8], buf: &mut Vec<u64>) -> std::io::Result<Listing> {
                         attr: info.FileAttributes,
                     },
                     child: NONE,
+                    // For a reparse point the EA size holds its tag (MS-FSCC, FileFullDirectoryInformation).
+                    link: is_link(info.FileAttributes, info.EaSize),
                 });
             }
             if info.NextEntryOffset == 0 {
@@ -151,9 +155,16 @@ pub fn stat(path: &[u8]) -> Option<Meta> {
     })
 }
 
+/// Is a reparse point with this tag a link to somewhere else (a name surrogate: junction, symbolic link), whose
+/// target is indexed where it really is? Other reparse folders (OneDrive's cloud files, projected file systems)
+/// hold their own files. An unknown tag (0) counts as a link.
+pub fn is_link(attr: u32, tag: u32) -> bool {
+    attr & ATTR_REPARSE != 0 && (tag == 0 || tag & 0x2000_0000 != 0)
+}
+
 /// Is this item a folder the walk goes into (not a junction or link)?
-pub fn descend(meta: &Meta) -> bool {
-    meta.attr & ATTR_DIR != 0 && meta.attr & ATTR_REPARSE == 0
+pub fn descend(it: &Item) -> bool {
+    it.meta.attr & ATTR_DIR != 0 && !it.link
 }
 
 /// A walked tree: listing 0 is the start folder; folders point at their listings through `Item::child`.
@@ -205,7 +216,7 @@ pub fn merge(trees: Vec<Tree>) -> Tree {
                         let start = d.names.len() as u32;
                         d.names.extend_from_slice(name);
                         by_name.insert(key, d.items.len());
-                        d.items.push(Item { name_start: start, name_len: it.name_len, meta: it.meta, child });
+                        d.items.push(Item { name_start: start, name_len: it.name_len, meta: it.meta, child, link: it.link });
                         out.entries += 1;
                     }
                 }
@@ -280,7 +291,7 @@ pub fn walk(root: &[u8], threads: usize, cancel: &AtomicBool, progress: &AtomicU
                         children.clear();
                         for i in 0..listing.items.len() {
                             let it = listing.items[i];
-                            if !descend(&it.meta) {
+                            if !descend(&it) {
                                 continue;
                             }
                             let mut child = Vec::with_capacity(path.len() + it.name_len as usize + 1);
@@ -398,6 +409,36 @@ mod tests {
         assert_eq!(idx.size[1], 1005);
         assert_eq!(idx.size[2], 5);
         assert!(list_dir(format!("{root}\\missing").as_bytes(), &mut Vec::new()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn links_are_not_walked_into() {
+        assert!(is_link(ATTR_DIR | ATTR_REPARSE, 0xA000_0003)); // junction
+        assert!(is_link(ATTR_DIR | ATTR_REPARSE, 0xA000_000C)); // symbolic link
+        assert!(is_link(ATTR_DIR | ATTR_REPARSE, 0)); // unknown
+        assert!(!is_link(ATTR_DIR | ATTR_REPARSE, 0x9000_101A)); // OneDrive (cloud files)
+        assert!(!is_link(ATTR_DIR, 0));
+        // A real junction back to its own folder: listed, never walked into.
+        let dir = std::env::temp_dir().join(format!("sf-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::write(dir.join("a").join("f.txt"), b"x").unwrap();
+        let ok = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(dir.join("a").join("loop"))
+            .arg(&dir)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "mklink /J");
+        let tree = walk(dir.to_string_lossy().as_bytes(), 2, &AtomicBool::new(false), &AtomicU64::new(0), &|_| false);
+        assert_eq!(tree.entries, 3); // a, a\f.txt, a\loop
+        let a = list_dir(dir.join("a").to_string_lossy().as_bytes(), &mut Vec::new()).unwrap();
+        let lp = a.items.iter().find(|it| a.name(it) == b"loop").unwrap();
+        assert!(lp.link && !descend(lp));
+        let _ = std::fs::remove_dir(dir.join("a").join("loop"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

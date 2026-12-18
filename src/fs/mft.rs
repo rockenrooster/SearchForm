@@ -10,7 +10,7 @@ use std::io;
 use rayon::prelude::*;
 
 use super::scan::{Item, Listing, Tree};
-use crate::index::{ATTR_DIR, ATTR_REPARSE, Meta, NONE, eq_fold, push_wtf8};
+use crate::index::{ATTR_DIR, Meta, NONE, eq_fold, push_wtf8};
 
 /// Something that reads bytes at an offset: a volume handle, or an image file in tests.
 pub trait Device: Sync {
@@ -552,8 +552,10 @@ pub fn tree(scan: &Scan, top: u32) -> Tree {
             let name = scan.name(e);
             let name_start = listing.names.len() as u32;
             listing.names.extend_from_slice(name);
-            let mut item = Item { name_start, name_len: name.len() as u32, meta: e.meta, child: NONE };
-            if e.meta.attr & ATTR_DIR != 0 && e.meta.attr & ATTR_REPARSE == 0 {
+            let mut item = Item { name_start, name_len: name.len() as u32, meta: e.meta, child: NONE, link: false };
+            // Into every folder, reparse points too: a junction or link has no records under it, a cloud folder
+            // (OneDrive) has its files.
+            if e.meta.attr & ATTR_DIR != 0 {
                 item.child = tree.listings.len() as u32;
                 tree.listings.push(Listing::default());
                 todo.push((e.record, item.child));

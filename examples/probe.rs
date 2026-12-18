@@ -97,7 +97,7 @@ fn main() {
                             let mut kids = Vec::new();
                             if let Ok(l) = &l {
                                 for it in &l.items {
-                                    if scan::descend(&it.meta) {
+                                    if scan::descend(it) {
                                         let mut c = path.clone();
                                         c.push(b'\\');
                                         c.extend_from_slice(l.name(it));

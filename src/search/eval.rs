@@ -246,7 +246,8 @@ fn test(idx: &Index, t: &Test, e: usize, buf: &mut Vec<u8>) -> bool {
             re.is_match(buf)
         }
         Test::Ext(exts) => ext_matches(exts, idx, e),
-        &Test::Size(lo, hi) => idx.attr[e] & ATTR_DIR == 0 && (lo..=hi).contains(&idx.size[e]),
+        // Folders by their total size, as Everything does with folder sizes indexed.
+        &Test::Size(lo, hi) => (lo..=hi).contains(&idx.size[e]),
         &Test::Date(f, lo, hi) => {
             let t = match f {
                 DateField::Modified => idx.mtime[e],
@@ -608,7 +609,9 @@ mod tests {
         assert_eq!(find(&x, "ww:win"), vec![r"C:\Windows\win.ini"]);
         assert_eq!(find(&x, "ext:mp3;exe").len(), 2);
         assert_eq!(find(&x, "audio:"), vec![r"D:\Music\song.mp3"]);
-        assert_eq!(find(&x, "size:>1mb"), vec![r"D:\Music\song.mp3"]);
+        // Folders by their total size, as in Everything.
+        assert_eq!(find(&x, "size:>1mb"), vec!["D:", r"D:\Music", r"D:\Music\song.mp3"]);
+        assert_eq!(find(&x, "size:>1mb file:"), vec![r"D:\Music\song.mp3"]);
         assert_eq!(find(&x, "folder: s"), vec![r"C:\Users", r"C:\Windows", r"C:\Windows\System32", r"D:\Music"]);
         assert_eq!(find(&x, "parent:c:\\windows"), vec![r"C:\Windows\System32", r"C:\Windows\win.ini"]);
         assert_eq!(find(&x, "root:"), vec!["C:", "D:"]);

@@ -966,7 +966,7 @@ fn help(hwnd: HWND) {
          *.mp3  a?c\twildcards (match the whole name)\n\
          c:\\users\\ x\tmatch in the full path (any \\ does)\n\n\
          case:  path:  ww:  wfn:  regex:  file:  folder:\n\
-         ext:jpg;png   size:>100mb   size:1mb..2mb   size:huge\n\
+         ext:jpg;png   size:>100mb   size:1mb..2mb   size:huge   (folders: total size)\n\
          dm:today   dm:lastweek   dm:2024   dm:>2024-05-01   dc:thisyear\n\
          attrib:H   parent:c:\\windows   len:>50   depth:2   empty:   root:\n\
          dupe:   sizedupe:   (duplicate names or sizes among the results)\n\

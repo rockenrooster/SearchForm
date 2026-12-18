@@ -59,7 +59,7 @@ Needs Windows 10 (version 1809) or later, 64-bit.
 | `*.mp3`, `IMG_????.jpg` | wildcards; a term with a wildcard matches the whole name |
 | `c:\users\ *.lnk` | a term with `\` matches the full path: shortcuts anywhere under `C:\Users` |
 | `ext:jpg;png` | by extension |
-| `size:>1gb`, `size:1mb..10mb`, `size:huge` | by size (`empty`, `tiny`, `small`, `medium`, `large`, `huge`, `gigantic`) |
+| `size:>1gb`, `size:1mb..10mb`, `size:huge` | by size, folders by their total size (`empty`, `tiny`, `small`, `medium`, `large`, `huge`, `gigantic`) |
 | `dm:today`, `dm:lastweek`, `dm:2024-05`, `dm:last3days`, `dc:>2024-01-01` | by date modified / created |
 | `attrib:H`, `attrib:!R` | by attributes (R H S D A C E ...) |
 | `parent:c:\windows` | directly in that folder |

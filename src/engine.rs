@@ -514,7 +514,7 @@ fn rescan_folder(eng: &Engine, path: &str, exclude: &[String]) {
         if is_excluded(exclude, &child) {
             continue;
         }
-        let tree = scan::descend(&it.meta).then(|| {
+        let tree = scan::descend(it).then(|| {
             let skip = |p: &[u8]| is_excluded(exclude, p);
             scan::walk(&child, 2, &eng.stop, &AtomicU64::new(0), &skip)
         });
