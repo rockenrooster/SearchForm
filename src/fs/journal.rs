@@ -1,0 +1,282 @@
+//! Watching a volume's USN change journal, without administrator rights.
+//!
+//! `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL` works for any user on a handle to the volume's root folder, but its
+//! records carry no names: only the changed file's ID, its folder's ID and why it changed. That is enough: each
+//! record marks its folder as changed, the folder's path comes from `OpenFileById`, and the folder is listed
+//! again. The journal outlives the program, so a start resumes where the index left off.
+
+use std::collections::HashMap;
+use std::io;
+
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_DESCRIPTOR, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType, FileNameInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
+    OpenFileById,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+
+use crate::win::wide;
+
+const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00F4;
+const FSCTL_READ_UNPRIVILEGED_USN_JOURNAL: u32 = 0x0009_03AB;
+const ERROR_JOURNAL_NOT_ACTIVE: u32 = 1179;
+const ERROR_JOURNAL_DELETE_IN_PROGRESS: u32 = 1178;
+const ERROR_JOURNAL_ENTRY_DELETED: u32 = 1181;
+
+const REASON_RENAME_OLD_NAME: u32 = 0x1000;
+const REASON_FILE_DELETE: u32 = 0x200;
+const ATTR_DIRECTORY: u32 = 0x10;
+
+#[derive(Debug)]
+pub enum JournalError {
+    /// No journal on this volume (or the file system has none).
+    NotActive,
+    /// The records since the requested position were overwritten, or the journal was recreated: rescan.
+    Lost,
+    Io(io::Error),
+}
+
+pub struct Journal {
+    root: HANDLE,
+    pub id: u64,
+    pub first_usn: i64,
+    pub next_usn: i64,
+    names: HashMap<u64, Option<String>>,
+}
+
+// SAFETY: the handle is used by one thread at a time (the watcher that owns the Journal).
+unsafe impl Send for Journal {}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        // SAFETY: opened in `open`.
+        unsafe { CloseHandle(self.root) };
+    }
+}
+
+/// What changed: folders (by ID) whose contents changed, and folders that moved or went (their cached paths die).
+#[derive(Default, Debug)]
+pub struct Batch {
+    pub dirty_folders: Vec<u64>,
+    pub next_usn: i64,
+}
+
+impl Journal {
+    /// Opens `volume` (`\\?\Volume{guid}\` or `C:\`).
+    pub fn open(volume: &str) -> Result<Journal, JournalError> {
+        let path = wide(volume);
+        // SAFETY: NUL-terminated path; the handle is owned by the Journal.
+        let h = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(JournalError::Io(io::Error::last_os_error()));
+        }
+        let mut j = Journal { root: h, id: 0, first_usn: 0, next_usn: 0, names: HashMap::new() };
+        j.query()?;
+        Ok(j)
+    }
+
+    fn query(&mut self) -> Result<(), JournalError> {
+        let mut out = [0u64; 8];
+        let mut got = 0u32;
+        // SAFETY: output buffer of the stated size.
+        let ok = unsafe {
+            DeviceIoControl(
+                self.root,
+                FSCTL_QUERY_USN_JOURNAL,
+                std::ptr::null(),
+                0,
+                out.as_mut_ptr().cast(),
+                64,
+                &mut got,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: plain call.
+            return Err(match unsafe { GetLastError() } {
+                ERROR_JOURNAL_NOT_ACTIVE | ERROR_JOURNAL_DELETE_IN_PROGRESS | 1 => JournalError::NotActive,
+                e => JournalError::Io(io::Error::from_raw_os_error(e as i32)),
+            });
+        }
+        self.id = out[0];
+        self.first_usn = out[1] as i64;
+        self.next_usn = out[2] as i64;
+        Ok(())
+    }
+
+    /// Records from `from` on (at most one buffer's worth; call again with the returned `next_usn` until it
+    /// stops moving). Fails with `Lost` if `from` is older than the journal keeps.
+    pub fn read(&mut self, journal_id: u64, from: i64) -> Result<Batch, JournalError> {
+        if journal_id != self.id {
+            return Err(JournalError::Lost);
+        }
+        // READ_USN_JOURNAL_DATA_V0: StartUsn, ReasonMask, ReturnOnlyOnClose, Timeout, BytesToWaitFor, UsnJournalID
+        let mut input = [0u8; 40];
+        input[0..8].copy_from_slice(&from.to_le_bytes());
+        input[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        input[32..40].copy_from_slice(&journal_id.to_le_bytes());
+        let mut buf = vec![0u64; 64 * 1024 / 8];
+        let mut got = 0u32;
+        // SAFETY: input and output buffers of the stated sizes.
+        let ok = unsafe {
+            DeviceIoControl(
+                self.root,
+                FSCTL_READ_UNPRIVILEGED_USN_JOURNAL,
+                input.as_ptr().cast(),
+                input.len() as u32,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
+                &mut got,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: plain call.
+            return Err(match unsafe { GetLastError() } {
+                ERROR_JOURNAL_ENTRY_DELETED | ERROR_JOURNAL_DELETE_IN_PROGRESS => JournalError::Lost,
+                ERROR_JOURNAL_NOT_ACTIVE => JournalError::NotActive,
+                e => JournalError::Io(io::Error::from_raw_os_error(e as i32)),
+            });
+        }
+        // SAFETY: the buffer is u64-backed; reinterpreting it as bytes for parsing.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, got as usize) };
+        Ok(self.parse(bytes, from))
+    }
+
+    fn parse(&mut self, bytes: &[u8], from: i64) -> Batch {
+        let mut b = Batch { next_usn: from, ..Default::default() };
+        if bytes.len() < 8 {
+            return b;
+        }
+        b.next_usn = i64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let mut off = 8;
+        while off + 60 <= bytes.len() {
+            let len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+            if len < 60 || off + len > bytes.len() {
+                break;
+            }
+            let r = &bytes[off..off + len];
+            let major = u16::from_le_bytes([r[4], r[5]]);
+            if major == 2 {
+                let frn = u64::from_le_bytes(r[8..16].try_into().unwrap());
+                let parent = u64::from_le_bytes(r[16..24].try_into().unwrap());
+                let reason = u32::from_le_bytes(r[40..44].try_into().unwrap());
+                let attrs = u32::from_le_bytes(r[52..56].try_into().unwrap());
+                if attrs & ATTR_DIRECTORY != 0 && reason & (REASON_RENAME_OLD_NAME | REASON_FILE_DELETE) != 0 {
+                    // The folder's path changes: forget it, and anything cached below it.
+                    self.forget(frn);
+                }
+                b.dirty_folders.push(parent);
+            }
+            off += len;
+        }
+        b.dirty_folders.sort_unstable();
+        b.dirty_folders.dedup();
+        b
+    }
+
+    fn forget(&mut self, frn: u64) {
+        if self.names.remove(&frn).is_some() {
+            // Paths below it are stale too; a moved folder is rare, so clear everything.
+            self.names.clear();
+        }
+    }
+
+    /// The path (from the volume's root, `\Users\x`) of the folder with this ID, or None if it is gone.
+    pub fn folder_path(&mut self, frn: u64) -> Option<String> {
+        if let Some(p) = self.names.get(&frn) {
+            return p.clone();
+        }
+        let p = self.resolve(frn);
+        if self.names.len() > 100_000 {
+            self.names.clear();
+        }
+        self.names.insert(frn, p.clone());
+        p
+    }
+
+    fn resolve(&self, frn: u64) -> Option<String> {
+        let mut id: FILE_ID_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        id.dwSize = std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32;
+        id.Type = FileIdType;
+        id.Anonymous.FileId = frn as i64;
+        // SAFETY: a valid descriptor; no access rights are needed to read the name.
+        let h = unsafe {
+            OpenFileById(
+                self.root,
+                &id,
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                FILE_FLAG_BACKUP_SEMANTICS,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut buf = vec![0u32; 8 * 1024];
+        // SAFETY: FILE_NAME_INFO is a length followed by UTF-16; the buffer is large enough for any path.
+        let ok = unsafe { GetFileInformationByHandleEx(h, FileNameInfo, buf.as_mut_ptr().cast(), (buf.len() * 4) as u32) };
+        // SAFETY: opened above.
+        unsafe { CloseHandle(h) };
+        if ok == 0 {
+            return None;
+        }
+        let len = buf[0] as usize / 2;
+        // SAFETY: the name follows the 4-byte length, inside the buffer.
+        let w = unsafe { std::slice::from_raw_parts((buf.as_ptr() as *const u16).add(2), len.min(buf.len() * 2 - 2)) };
+        Some(String::from_utf16_lossy(w))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file made in a temp folder shows up in C:'s journal as a change to that folder.
+    #[test]
+    fn sees_a_new_file() {
+        let mut j = match Journal::open("C:\\") {
+            Ok(j) => j,
+            Err(e) => {
+                eprintln!("no journal on C: ({e:?}): skipped");
+                return;
+            }
+        };
+        let start = j.next_usn;
+        let dir = std::env::temp_dir().join(format!("sf-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello.txt"), b"x").unwrap();
+        let want = dir.to_string_lossy().to_ascii_lowercase();
+        let mut from = start;
+        let mut found = false;
+        for _ in 0..50 {
+            let b = j.read(j.id, from).unwrap();
+            for f in &b.dirty_folders {
+                if let Some(p) = j.folder_path(*f) {
+                    if want.ends_with(&p.to_ascii_lowercase()) {
+                        found = true;
+                    }
+                }
+            }
+            if b.next_usn == from || found {
+                break;
+            }
+            from = b.next_usn;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(found, "the temp folder's change was not seen");
+        assert!(matches!(j.read(j.id ^ 1, from), Err(JournalError::Lost)));
+    }
+}

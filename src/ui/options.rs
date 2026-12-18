@@ -1,0 +1,666 @@
+//! Options: a small window painted by hand (toggles and buttons with clear hover and pressed states, light or
+//! dark), plus two edit boxes for folder lists. Changes apply on OK.
+
+use std::cell::RefCell;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteObject,
+    DrawTextW, EndPaint, ETO_OPAQUE, ExtTextOutW, HBRUSH, HDC, InvalidateRect, PAINTSTRUCT, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU,
+    VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+use windows_sys::w;
+
+use super::theme::{Metrics, Style, Theme, style_control};
+use super::with_app;
+use searchform::fs::volumes;
+use searchform::win::{self, wide};
+
+const CLASS: &str = "SearchForm.Options";
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Id {
+    StartWithWindows,
+    Background,
+    Updates,
+    Ipc,
+    Removable,
+    Drive(usize),
+    Hotkey,
+    Service,
+    CheckNow,
+    Rebuild,
+    Ok,
+    Cancel,
+}
+
+#[derive(Clone)]
+enum Kind {
+    Check(bool),
+    Button,
+    Hotkey,
+    Heading,
+    Note,
+}
+
+#[derive(Clone)]
+struct Item {
+    id: Option<Id>,
+    kind: Kind,
+    text: String,
+    rect: RECT,
+}
+
+struct State {
+    hwnd: HWND,
+    owner: HWND,
+    items: Vec<Item>,
+    drives: Vec<String>,
+    folders: HWND,
+    exclude: HWND,
+    hot: Option<Id>,
+    pressed: Option<Id>,
+    hotkey: (u32, u32),
+    recording: bool,
+    theme: Theme,
+    metrics: Metrics,
+    edit_brush: HBRUSH,
+    folders_label: RECT,
+    exclude_label: RECT,
+}
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(f)))
+}
+
+fn reg_string(path: &str, name: &str) -> Option<String> {
+    let (p, n) = (wide(path), wide(name));
+    let mut buf = vec![0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    // SAFETY: NUL-terminated names and a buffer of the stated size.
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, p.as_ptr(), n.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) };
+    (r == 0).then(|| win::from_wide(&buf))
+}
+
+/// Start with Windows: the per-user Run entry (which the installer also sets).
+pub fn starts_with_windows() -> bool {
+    reg_string(RUN_KEY, "SearchForm").is_some()
+}
+
+pub fn set_start_with_windows(on: bool) {
+    let (key, name) = (wide(RUN_KEY), wide("SearchForm"));
+    // SAFETY: NUL-terminated names; a REG_SZ value with its byte length.
+    unsafe {
+        if on {
+            let value = wide(&format!("\"{}\" --autostart", win::exe_path().display()));
+            RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, value.as_ptr().cast(), (value.len() * 2) as u32);
+            // A start-up entry turned off in Task Manager stays off unless this goes too.
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(APPROVED_KEY).as_ptr(), name.as_ptr());
+        } else {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
+        }
+    }
+}
+
+/// `Ctrl+Alt+Space`
+pub fn hotkey_text(hk: (u32, u32)) -> String {
+    if hk.1 == 0 {
+        return "None (click to set)".into();
+    }
+    let mut parts = Vec::new();
+    if hk.0 & MOD_CONTROL != 0 {
+        parts.push("Ctrl".to_string());
+    }
+    if hk.0 & MOD_ALT != 0 {
+        parts.push("Alt".into());
+    }
+    if hk.0 & MOD_SHIFT != 0 {
+        parts.push("Shift".into());
+    }
+    if hk.0 & MOD_WIN != 0 {
+        parts.push("Win".into());
+    }
+    let key = match hk.1 {
+        0x20 => "Space".to_string(),
+        0x70..=0x87 => format!("F{}", hk.1 - 0x6F),
+        0x30..=0x39 | 0x41..=0x5A => ((hk.1 as u8) as char).to_string(),
+        0xC0 => "`".into(),
+        v => format!("Key {v:#x}"),
+    };
+    parts.push(key);
+    parts.join("+")
+}
+
+fn key_down(vk: u16) -> bool {
+    // SAFETY: plain call.
+    unsafe { GetKeyState(vk as i32) < 0 }
+}
+
+fn describe_drives(skip: &[String], removable: bool) -> Vec<(String, String, bool)> {
+    let vols = volumes::volumes();
+    let pools = volumes::pools(&vols);
+    let mut out = Vec::new();
+    for v in &vols {
+        let Some(letter) = v.letter() else { continue };
+        let kind = match v.drive_type {
+            volumes::DRIVE_FIXED => "",
+            volumes::DRIVE_REMOVABLE if removable => "removable, ",
+            volumes::DRIVE_REMOVABLE => continue,
+            _ => continue,
+        };
+        let what = if v.pool {
+            let members: Vec<String> = pools
+                .iter()
+                .find(|p| p.letter == letter)
+                .map(|p| p.members.iter().map(|m| if m.label.is_empty() { "unnamed disk".into() } else { m.label.clone() }).collect())
+                .unwrap_or_default();
+            format!("DrivePool pool, read through its {} disks: {}", members.len(), members.join(", "))
+        } else {
+            format!("{kind}{}{}", v.fs, if v.label.is_empty() { String::new() } else { format!(", {}", v.label) })
+        };
+        let on = !skip.iter().any(|s| s.trim_end_matches('\\').eq_ignore_ascii_case(&letter));
+        out.push((letter, what, on));
+    }
+    out.sort();
+    out
+}
+
+pub fn open(owner: HWND) {
+    if let Some(h) = with(|s| s.hwnd) {
+        // SAFETY: our window.
+        unsafe { SetForegroundWindow(h) };
+        return;
+    }
+    let Some(settings) = with_app(|a| a.settings.clone()) else { return };
+    let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let class = wide(CLASS);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(wndproc),
+        hInstance: hinst,
+        hIcon: unsafe { LoadIconW(hinst, std::ptr::without_provenance::<u16>(1)) },
+        hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
+        lpszClassName: class.as_ptr(),
+        ..unsafe { std::mem::zeroed() }
+    };
+    unsafe { RegisterClassExW(&wc) };
+    let dpi = unsafe { GetDpiForWindow(owner) };
+    let metrics = Metrics::create(dpi);
+    let theme = Theme::light();
+    let (w, h) = (metrics.px(600), metrics.px(720));
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(owner, &mut r) };
+    let (x, y) = (r.left + ((r.right - r.left) - w) / 2, (r.top + 30).max(0));
+    let title = wide("SearchForm Options");
+    // SAFETY: an owned popup window.
+    let hwnd = unsafe {
+        CreateWindowExW(WS_EX_DLGMODALFRAME, class.as_ptr(), title.as_ptr(), WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, x, y, w, h, owner, std::ptr::null_mut(), hinst, std::ptr::null())
+    };
+    let edit = |text: &str| {
+        let t = wide(text);
+        // SAFETY: a child edit control.
+        let e = unsafe {
+            CreateWindowExW(
+                0,
+                w!("EDIT"),
+                t.as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
+                0,
+                0,
+                10,
+                10,
+                hwnd,
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            )
+        };
+        unsafe { SendMessageW(e, WM_SETFONT, metrics.font as usize, 0) };
+        style_control(e, Style::Explorer);
+        e
+    };
+    let folders = edit(&settings.index.folders.join("\r\n"));
+    let exclude = edit(&settings.index.exclude.join("\r\n"));
+    let drives = describe_drives(&settings.index.skip, true);
+    let mut st = State {
+        hwnd,
+        owner,
+        items: Vec::new(),
+        drives: drives.iter().map(|d| d.0.clone()).collect(),
+        folders,
+        exclude,
+        hot: None,
+        pressed: None,
+        hotkey: settings.hotkey,
+        recording: false,
+        edit_brush: unsafe { CreateSolidBrush(theme.panel) },
+        theme,
+        metrics,
+        folders_label: RECT::default(),
+        exclude_label: RECT::default(),
+    };
+    build(&mut st, &settings, &drives);
+    STATE.with(|s| *s.borrow_mut() = Some(st));
+    unsafe {
+        ShowWindow(hwnd, SW_SHOW);
+        EnableWindow(owner, 0);
+    }
+}
+
+fn build(st: &mut State, s: &crate::config::Settings, drives: &[(String, String, bool)]) {
+    let m = st.metrics;
+    let pad = m.px(16);
+    let row = m.line + m.px(10);
+    let mut c = RECT::default();
+    unsafe { GetClientRect(st.hwnd, &mut c) };
+    let width = c.right - 2 * pad;
+    let mut y = pad;
+    let mut items: Vec<Item> = Vec::new();
+    let push = |items: &mut Vec<Item>, id: Option<Id>, kind: Kind, text: String, h: i32, y: &mut i32| {
+        items.push(Item { id, kind, text, rect: RECT { left: pad, top: *y, right: pad + width, bottom: *y + h } });
+        *y += h;
+    };
+    push(&mut items, None, Kind::Heading, "General".into(), row, &mut y);
+    push(&mut items, Some(Id::StartWithWindows), Kind::Check(starts_with_windows()), "Start SearchForm when I sign in to Windows".into(), row, &mut y);
+    push(&mut items, Some(Id::Background), Kind::Check(s.run_in_background), "Keep running in the tray when the window is closed".into(), row, &mut y);
+    push(&mut items, Some(Id::Updates), Kind::Check(s.check_updates), "Check for updates automatically".into(), row, &mut y);
+    push(&mut items, Some(Id::Ipc), Kind::Check(s.everything_ipc), "Answer Everything's IPC (es.exe, launchers; after a restart)".into(), row, &mut y);
+    push(&mut items, None, Kind::Note, "Hotkey that shows the window:".into(), row, &mut y);
+    y -= row;
+    items.push(Item { id: Some(Id::Hotkey), kind: Kind::Hotkey, text: String::new(), rect: RECT { left: pad + m.px(230), top: y + m.px(2), right: pad + m.px(430), bottom: y + row - m.px(2) } });
+    y += row + m.px(8);
+    push(&mut items, None, Kind::Heading, "Drives".into(), row, &mut y);
+    for (i, (letter, what, on)) in drives.iter().enumerate() {
+        push(&mut items, Some(Id::Drive(i)), Kind::Check(*on), format!("{letter}   {what}"), row, &mut y);
+    }
+    push(&mut items, Some(Id::Removable), Kind::Check(s.index.removable), "Index removable drives too".into(), row, &mut y);
+    y += m.px(4);
+    let (note, button) = if crate::service::running() {
+        ("Fast indexing service: running (NTFS drives are read through their MFT)", "Remove the service")
+    } else if crate::service::installed() {
+        ("Fast indexing service: installed but not running", "Remove the service")
+    } else {
+        ("Fast indexing service: not installed (first indexing lists folders, which is slow)", "Install the service")
+    };
+    push(&mut items, None, Kind::Note, note.into(), row, &mut y);
+    let bw2 = m.px(170);
+    items.push(Item { id: Some(Id::Service), kind: Kind::Button, text: button.into(), rect: RECT { left: pad, top: y, right: pad + bw2, bottom: y + m.line + m.px(14) } });
+    y += m.line + m.px(14) + m.px(4);
+    y += m.px(8);
+    st.folders_label = RECT { left: pad, top: y, right: pad + width, bottom: y + row };
+    y += row;
+    let eh = m.line * 4 + m.px(8);
+    unsafe { MoveWindow(st.folders, pad, y, width, eh, 1) };
+    y += eh + m.px(8);
+    st.exclude_label = RECT { left: pad, top: y, right: pad + width, bottom: y + row };
+    y += row;
+    unsafe { MoveWindow(st.exclude, pad, y, width, eh, 1) };
+    y += eh + m.px(12);
+    let bw = m.px(130);
+    let bh = m.line + m.px(14);
+    items.push(Item { id: Some(Id::Rebuild), kind: Kind::Button, text: "Rebuild the index".into(), rect: RECT { left: pad, top: y, right: pad + bw, bottom: y + bh } });
+    items.push(Item { id: Some(Id::CheckNow), kind: Kind::Button, text: "Check for updates".into(), rect: RECT { left: pad + bw + m.px(8), top: y, right: pad + 2 * bw + m.px(8), bottom: y + bh } });
+    let right = c.right - pad;
+    items.push(Item { id: Some(Id::Cancel), kind: Kind::Button, text: "Cancel".into(), rect: RECT { left: right - m.px(90), top: y, right, bottom: y + bh } });
+    items.push(Item { id: Some(Id::Ok), kind: Kind::Button, text: "OK".into(), rect: RECT { left: right - m.px(188), top: y, right: right - m.px(98), bottom: y + bh } });
+    y += bh + pad;
+    st.items = items;
+    // Fit the window's height to the content.
+    let mut wr = RECT::default();
+    unsafe {
+        GetWindowRect(st.hwnd, &mut wr);
+        let extra = (wr.bottom - wr.top) - c.bottom;
+        SetWindowPos(st.hwnd, std::ptr::null_mut(), 0, 0, wr.right - wr.left, y + extra, SWP_NOMOVE | SWP_NOZORDER);
+    }
+}
+
+fn fill(hdc: HDC, r: &RECT, color: u32) {
+    // SAFETY: an opaque empty text output fills the rectangle.
+    unsafe {
+        SetBkColor(hdc, color);
+        ExtTextOutW(hdc, 0, 0, ETO_OPAQUE, r, std::ptr::null(), 0, std::ptr::null());
+    }
+}
+
+fn text(hdc: HDC, r: &RECT, s: &str, flags: u32) {
+    if s.is_empty() {
+        return; // DrawTextW reads the string even for a zero length
+    }
+    let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
+    let mut rr = *r;
+    // SAFETY: a NUL-terminated buffer; the length excludes the NUL.
+    unsafe { DrawTextW(hdc, w.as_ptr(), w.len() as i32 - 1, &mut rr, flags | DT_NOPREFIX) };
+}
+
+fn paint(st: &State, hdc: HDC) {
+    let t = &st.theme;
+    let m = &st.metrics;
+    let mut c = RECT::default();
+    unsafe {
+        GetClientRect(st.hwnd, &mut c);
+        SetBkMode(hdc, TRANSPARENT as i32);
+    }
+    fill(hdc, &c, t.back);
+    unsafe {
+        SelectObject(hdc, m.font);
+        SetTextColor(hdc, t.fore);
+    }
+    text(hdc, &st.folders_label, "Folders to index as well (one per line; network shares, other file systems):", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    text(hdc, &st.exclude_label, "Folders never to index (one per line):", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    for it in &st.items {
+        let hot = it.id.is_some() && st.hot == it.id;
+        let pressed = hot && st.pressed == it.id;
+        match &it.kind {
+            Kind::Heading => unsafe {
+                SelectObject(hdc, m.bold);
+                SetTextColor(hdc, t.fore);
+                text(hdc, &it.rect, &it.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(hdc, m.font);
+            },
+            Kind::Note => unsafe {
+                SetTextColor(hdc, t.fore);
+                text(hdc, &it.rect, &it.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_WORDBREAK);
+            },
+            Kind::Check(on) => {
+                if hot {
+                    fill(hdc, &it.rect, t.hover);
+                }
+                let b = m.px(14);
+                let top = it.rect.top + (it.rect.bottom - it.rect.top - b) / 2;
+                let bx = RECT { left: it.rect.left + m.px(4), top, right: it.rect.left + m.px(4) + b, bottom: top + b };
+                fill(hdc, &bx, if *on { t.highlight } else { t.border });
+                if !*on {
+                    fill(hdc, &RECT { left: bx.left + 1, top: bx.top + 1, right: bx.right - 1, bottom: bx.bottom - 1 }, if pressed { t.hover } else { t.panel });
+                } else {
+                    unsafe { SetTextColor(hdc, t.highlight_text) };
+                    text(hdc, &bx, "\u{2713}", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+                unsafe { SetTextColor(hdc, t.fore) };
+                let tr = RECT { left: bx.right + m.px(10), ..it.rect };
+                text(hdc, &tr, &it.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
+            Kind::Button => {
+                let back = if pressed { t.highlight } else if hot { t.hover } else { t.panel };
+                fill(hdc, &it.rect, if hot { t.highlight } else { t.border });
+                fill(hdc, &RECT { left: it.rect.left + 1, top: it.rect.top + 1, right: it.rect.right - 1, bottom: it.rect.bottom - 1 }, back);
+                unsafe { SetTextColor(hdc, if pressed { t.highlight_text } else { t.fore }) };
+                text(hdc, &it.rect, &it.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+            Kind::Hotkey => {
+                fill(hdc, &it.rect, if st.recording || hot { t.highlight } else { t.border });
+                fill(hdc, &RECT { left: it.rect.left + 1, top: it.rect.top + 1, right: it.rect.right - 1, bottom: it.rect.bottom - 1 }, if hot && !st.recording { t.hover } else { t.panel });
+                unsafe { SetTextColor(hdc, t.fore) };
+                let s = if st.recording { "Press a shortcut (Esc: cancel, Backspace: none)".to_string() } else { hotkey_text(st.hotkey) };
+                let tr = RECT { left: it.rect.left + m.px(8), ..it.rect };
+                text(hdc, &tr, &s, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
+        }
+    }
+}
+
+fn hit(st: &State, x: i32, y: i32) -> Option<Id> {
+    st.items.iter().find(|it| it.id.is_some() && x >= it.rect.left && x < it.rect.right && y >= it.rect.top && y < it.rect.bottom).and_then(|it| it.id)
+}
+
+fn lines(h: HWND) -> Vec<String> {
+    let n = unsafe { GetWindowTextLengthW(h) };
+    let mut buf = vec![0u16; n as usize + 1];
+    unsafe { GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) };
+    win::from_wide(&buf).lines().map(|l| l.trim().trim_end_matches('\\').to_string()).filter(|l| !l.is_empty()).collect()
+}
+
+fn checked(st: &State, id: Id) -> bool {
+    st.items.iter().any(|it| it.id == Some(id) && matches!(it.kind, Kind::Check(true)))
+}
+
+fn close(apply: bool) {
+    let Some(st) = STATE.with(|s| s.borrow_mut().take()) else { return };
+    if apply {
+        let skip: Vec<String> = st.drives.iter().enumerate().filter(|(i, _)| !checked(&st, Id::Drive(*i))).map(|(_, d)| d.clone()).collect();
+        let index = searchform::engine::Options {
+            skip,
+            folders: lines(st.folders),
+            exclude: lines(st.exclude),
+            removable: checked(&st, Id::Removable),
+        };
+        set_start_with_windows(checked(&st, Id::StartWithWindows));
+        let (background, updates, ipc, hotkey) = (checked(&st, Id::Background), checked(&st, Id::Updates), checked(&st, Id::Ipc), st.hotkey);
+        with_app(|a| {
+            a.settings.run_in_background = background;
+            a.settings.check_updates = updates;
+            a.settings.everything_ipc = ipc;
+            if a.settings.hotkey != hotkey {
+                a.settings.hotkey = hotkey;
+                a.register_hotkey();
+            }
+            if a.settings.index != index {
+                a.settings.index = index.clone();
+                a.engine.reconfigure(index);
+            }
+            a.settings.save();
+        });
+    }
+    unsafe {
+        EnableWindow(st.owner, 1);
+        DestroyWindow(st.hwnd);
+        SetForegroundWindow(st.owner);
+        DeleteObject(st.edit_brush);
+    }
+    st.metrics.destroy();
+    st.theme.destroy();
+}
+
+fn click(id: Id) {
+    match id {
+        Id::Ok => close(true),
+        Id::Cancel => close(false),
+        Id::Hotkey => {
+            with(|s| {
+                s.recording = true;
+                unsafe {
+                    SetFocus(s.hwnd);
+                    InvalidateRect(s.hwnd, std::ptr::null(), 0);
+                }
+            });
+        }
+        Id::Rebuild => {
+            let owner = with(|s| s.owner);
+            with_app(|a| {
+                let roots: Vec<String> = a.engine.index.read().unwrap_or_else(|p| p.into_inner()).roots.iter().map(|r| r.path.clone()).collect();
+                for r in roots {
+                    a.engine.rescan(&r);
+                }
+            });
+            if let Some(o) = owner {
+                unsafe { InvalidateRect(o, std::ptr::null(), 0) };
+            }
+        }
+        Id::Service => {
+            let Some(owner) = with(|s| s.owner) else { return };
+            close(false);
+            let install = !crate::service::installed();
+            let h = owner as usize;
+            std::thread::spawn(move || {
+                let code = crate::service::run_elevated(if install { "--install-service" } else { "--uninstall-service" });
+                let ok = code == Some(0);
+                // SAFETY: tells the window how it went.
+                unsafe { PostMessageW(h as HWND, super::WM_SERVICE, (install as usize) | ((ok as usize) << 1), 0) };
+            });
+        }
+        Id::CheckNow => {
+            if let Some(o) = with(|s| s.owner) {
+                crate::update::check_now(o);
+            }
+        }
+        other => {
+            with(|s| {
+                for it in &mut s.items {
+                    if it.id == Some(other) {
+                        if let Kind::Check(on) = it.kind {
+                            it.kind = Kind::Check(!on);
+                        }
+                    }
+                }
+                unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) };
+            });
+        }
+    }
+}
+
+/// Keys for the options window (the hotkey recorder; Enter and Esc). True when handled.
+pub fn dialog_message(msg: &MSG) -> bool {
+    let Some((hwnd, recording, edits)) = with(|s| (s.hwnd, s.recording, [s.folders, s.exclude])) else { return false };
+    if msg.hwnd != hwnd && !edits.contains(&msg.hwnd) {
+        return false;
+    }
+    if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
+        return false;
+    }
+    let vk = msg.wParam as u16;
+    if recording {
+        if matches!(vk, VK_SHIFT | VK_CONTROL | VK_MENU | VK_LWIN | VK_RWIN) {
+            return true;
+        }
+        with(|s| {
+            match vk {
+                VK_ESCAPE => {}
+                VK_BACK => s.hotkey = (0, 0),
+                _ => {
+                    let mut mods = 0;
+                    if key_down(VK_CONTROL) {
+                        mods |= MOD_CONTROL;
+                    }
+                    if key_down(VK_MENU) {
+                        mods |= MOD_ALT;
+                    }
+                    if key_down(VK_SHIFT) {
+                        mods |= MOD_SHIFT;
+                    }
+                    if key_down(VK_LWIN) || key_down(VK_RWIN) {
+                        mods |= MOD_WIN;
+                    }
+                    // A key on its own would be taken from every program: only F13-F24, Pause and Scroll Lock go bare.
+                    if mods != 0 || matches!(vk, 0x7C..=0x87 | 0x13 | 0x91) {
+                        s.hotkey = (mods, vk as u32);
+                    }
+                }
+            }
+            s.recording = false;
+            unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) };
+        });
+        return true;
+    }
+    match vk {
+        VK_ESCAPE => {
+            close(false);
+            true
+        }
+        VK_RETURN if msg.hwnd == hwnd => {
+            close(true);
+            true
+        }
+        VK_TAB => {
+            // Between the two edit boxes.
+            let next = if msg.hwnd == edits[0] { edits[1] } else { edits[0] };
+            unsafe { SetFocus(next) };
+            true
+        }
+        _ => false,
+    }
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let r = std::panic::catch_unwind(|| -> Option<LRESULT> {
+        match msg {
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
+                let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+                with(|s| paint(s, hdc));
+                unsafe { EndPaint(hwnd, &ps) };
+                Some(0)
+            }
+            WM_ERASEBKGND => Some(1),
+            WM_CTLCOLOREDIT => with(|s| unsafe {
+                SetTextColor(wparam as HDC, s.theme.fore);
+                SetBkColor(wparam as HDC, s.theme.panel);
+                s.edit_brush as LRESULT
+            }),
+            WM_MOUSEMOVE => {
+                let (x, y) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
+                with(|s| {
+                    let h = hit(s, x, y);
+                    if h != s.hot {
+                        s.hot = h;
+                        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                    }
+                });
+                let mut tme = windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
+                    dwFlags: windows_sys::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme) };
+                Some(0)
+            }
+            WM_MOUSELEAVE => {
+                with(|s| {
+                    s.hot = None;
+                    s.pressed = None;
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                });
+                Some(0)
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
+                with(|s| {
+                    s.pressed = hit(s, x, y);
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                });
+                unsafe { SetCapture(hwnd) };
+                Some(0)
+            }
+            WM_LBUTTONUP => {
+                unsafe { ReleaseCapture() };
+                let (x, y) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
+                let fire = with(|s| {
+                    let p = s.pressed.take();
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                    p.filter(|p| hit(s, x, y) == Some(*p))
+                })
+                .flatten();
+                if let Some(id) = fire {
+                    click(id);
+                }
+                Some(0)
+            }
+            WM_CLOSE => {
+                close(false);
+                Some(0)
+            }
+            _ => None,
+        }
+    });
+    match r {
+        Ok(Some(v)) => v,
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}

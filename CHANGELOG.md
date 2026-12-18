@@ -1,0 +1,18 @@
+# Changelog
+
+Each release's notes; the release workflow copies a version's section onto its GitHub release.
+
+## 0.1.0.0
+
+- First release: an Everything-style index of every file and folder on the fixed drives, searched as you type, with
+  Everything's search syntax (wildcards, `|` `!` `< >`, quotes, `ext:` `size:` `dm:` `dc:` `attrib:` `parent:`
+  `path:` `case:` `ww:` `wfn:` `regex:` `file:` `folder:` `len:` `depth:` `empty:` `root:`, the file-kind macros).
+- StableBit DrivePool pools found automatically, read through their member disks and kept current through the
+  members' change journals; duplicated files show once.
+- Kept current from the drives' USN change journals without administrator rights, also across restarts; drives
+  without a journal are watched for changes.
+- The optional fast indexing service reads drives' MFT (seconds instead of minutes for a first index).
+- Menu bar like Everything's (File, Edit, View, Search, Bookmarks, Tools, Help), Explorer's context menu, drag and
+  drop, copy, Recycle Bin, Properties, export to `.efu`/CSV/text, bookmarks and recent searches, tray icon, hotkey.
+- Answers Everything's IPC (`es.exe -instance SearchForm`, launchers).
+- Signed updates from GitHub releases.

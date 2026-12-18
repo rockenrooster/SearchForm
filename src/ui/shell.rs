@@ -1,0 +1,286 @@
+//! Explorer's side of things: opening, showing in Explorer, the Explorer context menu, dragging files out, the
+//! clipboard, the Recycle Bin and file-type icons. Anything the user sees open starts at normal priority.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use windows::Win32::Foundation::{HWND as WHWND, LPARAM as WLPARAM, LRESULT as WLRESULT, POINT as WPOINT, WPARAM as WWPARAM};
+use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropSource};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, IContextMenu,
+    IContextMenu3, ILFree, IShellFolder, SHDoDragDrop, SHGetDesktopFolder, SHOpenFolderAndSelectItems,
+    SHParseDisplayName,
+};
+use windows::Win32::UI::WindowsAndMessaging::HMENU as WHMENU;
+use windows::core::{Interface, PCWSTR};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
+use windows_sys::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::UI::Controls::{HIMAGELIST, ILD_TRANSPARENT, ImageList_Draw};
+use windows_sys::Win32::UI::Shell::{
+    FO_DELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW, SHGFI_SMALLICON,
+    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, ShellExecuteW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx,
+};
+use windows_sys::w;
+
+use crate::priority;
+use searchform::win::wide;
+
+/// Opens a file or folder as a double-click in Explorer would.
+pub fn open(path: &str) -> bool {
+    let p = wide(path);
+    // SAFETY: NUL-terminated strings; ShellExecute returns > 32 on success.
+    priority::normal_for(|| unsafe {
+        ShellExecuteW(std::ptr::null_mut(), w!("open"), p.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) as isize > 32
+    })
+}
+
+/// Shows the file's or folder's Properties.
+pub fn properties(path: &str) {
+    let p = wide(path);
+    // SAFETY: as above.
+    priority::normal_for(|| unsafe {
+        ShellExecuteW(std::ptr::null_mut(), w!("properties"), p.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+    });
+}
+
+struct Pidl(*mut ITEMIDLIST);
+
+impl Drop for Pidl {
+    fn drop(&mut self) {
+        // SAFETY: allocated by SHParseDisplayName.
+        unsafe { ILFree(Some(self.0)) };
+    }
+}
+
+fn pidl(path: &str) -> Option<Pidl> {
+    let p = wide(path);
+    let mut out: *mut ITEMIDLIST = std::ptr::null_mut();
+    // SAFETY: NUL-terminated path; the PIDL is freed by Pidl's Drop.
+    unsafe { SHParseDisplayName(PCWSTR(p.as_ptr()), None, &mut out, 0, None) }.ok()?;
+    (!out.is_null()).then_some(Pidl(out))
+}
+
+/// Opens the folder holding `path` in Explorer with it selected.
+pub fn reveal(path: &str) {
+    let Some(item) = pidl(path) else {
+        if let Some(i) = path.rfind('\\') {
+            open(&path[..i]);
+        }
+        return;
+    };
+    // SAFETY: a valid absolute PIDL (no folder: the item's own parent is opened).
+    priority::normal_for(|| unsafe {
+        let _ = SHOpenFolderAndSelectItems(item.0, None, 0);
+    });
+}
+
+fn shell_object<T: Interface>(hwnd: HWND, paths: &[String]) -> Option<(T, Vec<Pidl>)> {
+    let pidls: Vec<Pidl> = paths.iter().filter_map(|p| pidl(p)).collect();
+    if pidls.is_empty() {
+        return None;
+    }
+    let raw: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| p.0 as *const _).collect();
+    // SAFETY: absolute PIDLs are relative to the desktop folder, which takes items from any folders.
+    let obj = unsafe {
+        let desktop: IShellFolder = SHGetDesktopFolder().ok()?;
+        desktop.GetUIObjectOf::<T>(WHWND(hwnd), &raw, None).ok()?
+    };
+    Some((obj, pidls))
+}
+
+/// Drags the files out (to Explorer, an editor, a chat...). Returns when the drop is over.
+pub fn drag(hwnd: HWND, paths: &[String]) {
+    let Some((data, _pidls)) = shell_object::<windows::Win32::System::Com::IDataObject>(hwnd, paths) else { return };
+    // SAFETY: a valid data object; a null drop source makes the shell use its own.
+    unsafe {
+        let _ = SHDoDragDrop(Some(WHWND(hwnd)), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+    }
+}
+
+thread_local! {
+    /// The context menu being shown, so its submenus (Send to, Open with) can draw themselves.
+    static MENU: RefCell<Option<IContextMenu3>> = const { RefCell::new(None) };
+}
+
+/// Lets an open context menu's own submenus handle their messages (WM_INITMENUPOPUP, WM_DRAWITEM,
+/// WM_MEASUREITEM, WM_MENUCHAR).
+pub fn menu_message(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    MENU.with(|m| {
+        let m = m.try_borrow().ok()?;
+        let cm = m.as_ref()?;
+        let mut result = WLRESULT(0);
+        // SAFETY: forwarding a menu message to the menu that owns it.
+        unsafe { cm.HandleMenuMsg2(msg, WWPARAM(wparam), WLPARAM(lparam), Some(&mut result)) }.ok()?;
+        Some(result.0)
+    })
+}
+
+const SHELL_FIRST: u32 = 1000;
+const CMIC_MASK_UNICODE: u32 = 0x4000;
+
+/// Shows Explorer's context menu for `paths` at `pt` (screen), with `ours` on top. Returns the id of one of ours
+/// if picked; Explorer's own commands are run here.
+pub fn context_menu(hwnd: HWND, paths: &[String], pt: POINT, ours: &[(u32, &str)], extended: bool) -> Option<u32> {
+    // SAFETY: a new popup menu, destroyed below.
+    let menu = unsafe { CreatePopupMenu() };
+    for (id, label) in ours {
+        let l = wide(label);
+        // SAFETY: NUL-terminated label.
+        unsafe { AppendMenuW(menu, MF_STRING, *id as usize, l.as_ptr()) };
+    }
+    let shell = shell_object::<IContextMenu>(hwnd, paths);
+    if let Some((cm, _)) = &shell {
+        unsafe {
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            let flags = CMF_NORMAL | if extended { CMF_EXTENDEDVERBS } else { 0 };
+            let _ = cm.QueryContextMenu(WHMENU(menu), ours.len() as u32 + 1, SHELL_FIRST, 0x7FFF, flags);
+        }
+        MENU.with(|m| *m.borrow_mut() = cm.cast::<IContextMenu3>().ok());
+    }
+    // SAFETY: a modal menu loop on our window.
+    let cmd = unsafe { TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, std::ptr::null()) } as u32;
+    MENU.with(|m| *m.borrow_mut() = None);
+    let mut picked = None;
+    if cmd >= SHELL_FIRST {
+        if let Some((cm, _)) = &shell {
+            let mut info: CMINVOKECOMMANDINFOEX = unsafe { std::mem::zeroed() };
+            info.cbSize = std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32;
+            info.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+            info.hwnd = WHWND(hwnd);
+            info.lpVerb = windows::core::PCSTR((cmd - SHELL_FIRST) as usize as *const u8);
+            info.lpVerbW = PCWSTR((cmd - SHELL_FIRST) as usize as *const u16);
+            info.nShow = SW_SHOWNORMAL;
+            info.ptInvoke = WPOINT { x: pt.x, y: pt.y };
+            // SAFETY: a command id from this menu, by ordinal.
+            priority::normal_for(|| unsafe {
+                let _ = cm.InvokeCommand((&info as *const CMINVOKECOMMANDINFOEX).cast());
+            });
+        }
+    } else if cmd != 0 {
+        picked = Some(cmd);
+    }
+    // SAFETY: created above; the shell's submenus go with it.
+    unsafe { DestroyMenu(menu) };
+    picked
+}
+
+pub fn copy_text(hwnd: HWND, text: &str) -> bool {
+    let w: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    set_clipboard(hwnd, &[(13 /* CF_UNICODETEXT */, bytes_of(&w))])
+}
+
+fn bytes_of(w: &[u16]) -> Vec<u8> {
+    w.iter().flat_map(|c| c.to_le_bytes()).collect()
+}
+
+/// Puts the files on the clipboard as Explorer's Copy does (paste in Explorer copies them).
+pub fn copy_files(hwnd: HWND, paths: &[String]) -> bool {
+    // DROPFILES { pFiles = 20, pt, fNC, fWide = 1 } then a double-NUL-terminated list.
+    let mut data = Vec::with_capacity(20 + paths.iter().map(|p| p.len() * 2 + 2).sum::<usize>() + 2);
+    data.extend_from_slice(&20u32.to_le_bytes());
+    data.extend_from_slice(&[0; 12]);
+    data.extend_from_slice(&1u32.to_le_bytes());
+    for p in paths {
+        data.extend(bytes_of(&wide(p)));
+    }
+    data.extend_from_slice(&[0, 0]);
+    // SAFETY: a NUL-terminated format name.
+    let effect = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) };
+    let text: String = paths.join("\r\n");
+    let t: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    set_clipboard(hwnd, &[(15 /* CF_HDROP */, data), (effect, 1u32.to_le_bytes().to_vec()), (13, bytes_of(&t))])
+}
+
+fn set_clipboard(hwnd: HWND, formats: &[(u32, Vec<u8>)]) -> bool {
+    // SAFETY: the clipboard is opened, filled with moveable global memory it then owns, and closed.
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        for (fmt, bytes) in formats {
+            let h = GlobalAlloc(GHND, bytes.len().max(1));
+            if h.is_null() {
+                continue;
+            }
+            let p = GlobalLock(h) as *mut u8;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+                GlobalUnlock(h);
+                SetClipboardData(*fmt, h);
+            }
+        }
+        CloseClipboard();
+    }
+    true
+}
+
+/// Moves the files to the Recycle Bin, after Windows' own confirmation. True if the user went ahead.
+pub fn recycle(hwnd: HWND, paths: &[String]) -> bool {
+    let mut from: Vec<u16> = Vec::new();
+    for p in paths {
+        from.extend(p.encode_utf16());
+        from.push(0);
+    }
+    from.push(0);
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.hwnd = hwnd;
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.as_ptr();
+    op.fFlags = (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING) as u16;
+    // SAFETY: a double-NUL-terminated list; Windows asks for confirmation itself.
+    unsafe { SHFileOperationW(&mut op) == 0 && op.fAnyOperationsAborted == 0 }
+}
+
+thread_local! {
+    static ICONS: RefCell<(HIMAGELIST, HashMap<Vec<u8>, i32>)> = RefCell::new((0, HashMap::new()));
+}
+
+/// The system's small icon for a file name (by extension) or a folder, as an index into its image list.
+pub fn icon_for(name: &[u8], dir: bool) -> (HIMAGELIST, i32) {
+    let key: Vec<u8> = if dir {
+        b"<dir>".to_vec()
+    } else {
+        match memchr::memrchr(b'.', name) {
+            Some(i) => name[i..].to_ascii_lowercase(),
+            None => Vec::new(),
+        }
+    };
+    ICONS.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(&i) = c.1.get(&key) {
+            return (c.0, i);
+        }
+        let probe = if dir { "folder".to_string() } else { format!("x{}", String::from_utf8_lossy(&key)) };
+        let p = wide(&probe);
+        let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+        // SAFETY: NUL-terminated name; with USEFILEATTRIBUTES nothing is read from disk.
+        let list = unsafe {
+            SHGetFileInfoW(
+                p.as_ptr(),
+                if dir { 0x10 } else { 0x80 },
+                &mut info,
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+            )
+        };
+        if list != 0 {
+            c.0 = list as HIMAGELIST;
+        }
+        c.1.insert(key, info.iIcon);
+        (c.0, info.iIcon)
+    })
+}
+
+pub fn draw_icon(list: HIMAGELIST, index: i32, hdc: windows_sys::Win32::Graphics::Gdi::HDC, x: i32, y: i32) {
+    if list != 0 {
+        // SAFETY: the system image list and an index from it.
+        unsafe { ImageList_Draw(list, index, hdc, x, y, ILD_TRANSPARENT) };
+    }
+}

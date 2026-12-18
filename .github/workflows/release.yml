@@ -1,0 +1,137 @@
+name: Release
+
+# Releases are tagged v<x.y.z.w> by release.ps1. The installer is built here from the tag and published with its
+# signed update manifest, which installed copies check. (WaveForm's release workflow.)
+#
+# Two jobs on two machines: "build" runs every compiler and build script and never has the signing key or a token
+# that can write; "publish" starts from a fresh checkout, takes only the built files from it, signs the manifest,
+# checks the signature with the key the app trusts, and publishes.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to release, for example v0.1.0.0 (start the run from that same tag)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  INPUT_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      # Actions are pinned to the commits of their major tags. No token is left in .git/config while code builds.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.INPUT_TAG }}
+          persist-credentials: false
+
+      - name: Resolve version
+        shell: pwsh
+        run: |
+          $tag = $env:INPUT_TAG
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+\.\d+)$') { throw "Tag must look like v0.1.0.0" }
+          "VERSION=$($matches[1])" >> $env:GITHUB_ENV
+
+      - name: Install Rust
+        shell: pwsh
+        run: |
+          $channel = (Select-String -Path rust-toolchain.toml -Pattern 'channel = "([^"]+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $channel --profile minimal --target x86_64-pc-windows-msvc
+
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          # The runner image has it; install it only when it does not.
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --version 6.7.1 --no-progress -y }
+
+      # What CI checks, again here: a release must not wait on CI or ship what it would have stopped.
+      - name: Tests
+        run: cargo test --release --locked
+
+      - name: Build the exe and the installer
+        shell: pwsh
+        run: .\build.ps1 -Version $env:VERSION -NoIncrement
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-files
+          path: |
+            artifacts/SearchForm-Setup.exe
+            artifacts/SearchForm-Setup.exe.sha256
+            artifacts/SearchForm.exe
+            artifacts/SearchForm.exe.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: windows-latest
+    # The signing key is a secret of the "release" environment, which GitHub opens only to runs from a v* tag: no
+    # workflow on a branch can read it. (A manual run must be started "from" the tag, not from main.)
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.INPUT_TAG }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-files
+          path: artifacts
+
+      - name: Resolve version
+        shell: pwsh
+        run: |
+          $tag = $env:INPUT_TAG
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+\.\d+)$') { throw "Tag must look like v0.1.0.0" }
+          "TAG=$tag" >> $env:GITHUB_ENV
+          "VERSION=$($matches[1])" >> $env:GITHUB_ENV
+
+      # Only PowerShell from this fresh checkout runs with the key: it hashes the installer, signs the manifest and
+      # verifies the signature with the public key compiled into the app (a wrong secret stops the release here).
+      - name: Sign the update manifest
+        shell: pwsh
+        env:
+          SEARCHFORM_UPDATE_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.SEARCHFORM_UPDATE_SIGNING_PRIVATE_KEY_PEM }}
+        run: .\build.ps1 -Version $env:VERSION -SignOnly
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $assets = @(
+            "artifacts\SearchForm-Setup.exe",
+            "artifacts\SearchForm-Setup.exe.sha256",
+            "artifacts\SearchForm-Setup.exe.manifest.json",
+            "artifacts\SearchForm-Setup.exe.manifest.sig",
+            "artifacts\SearchForm.exe",
+            "artifacts\SearchForm.exe.sha256"
+          )
+          $notesPath = Join-Path $env:RUNNER_TEMP "notes.md"
+          $content = Get-Content CHANGELOG.md -Raw
+          $section = [regex]::Match($content, "(?ms)^## $([regex]::Escape($env:VERSION))\b[^`r`n]*\r?\n(.*?)(?=^## |\z)")
+          if ($section.Success -and $section.Groups[1].Value.Trim()) {
+            $notes = $section.Groups[1].Value.Trim()
+          } else {
+            $notes = gh api "repos/$env:GITHUB_REPOSITORY/releases/generate-notes" -f tag_name=$env:TAG -q .body
+          }
+          $notes += "`n`n**Install:** download ``SearchForm-Setup.exe`` and run it (no administrator rights needed, except for the optional fast indexing service); installed copies update themselves. Or run ``SearchForm.exe`` from anywhere, no install. Windows 10 1809 or later, 64-bit."
+          Set-Content $notesPath -Value $notes -Encoding utf8NoBOM
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $env:TAG --notes-file $notesPath
+            gh release upload $env:TAG @assets --clobber
+          } else {
+            gh release create $env:TAG @assets --verify-tag --title "SearchForm $env:VERSION" --notes-file $notesPath
+          }

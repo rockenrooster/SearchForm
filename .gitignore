@@ -1,0 +1,15 @@
+# Builds
+/target/
+/artifacts/
+/dist/
+
+# Keys (the update signing key) stay on this PC and in the repository's "release" environment, wherever one is put.
+/keys/
+*.pem
+*.key
+*.pfx
+
+# Local backups before big changes
+Backup_pre-*/
+
+/.claude/settings.local.json

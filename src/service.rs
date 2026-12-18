@@ -1,0 +1,322 @@
+//! The SearchForm service: reads volumes' MFTs for SearchForm when it runs without administrator rights (as
+//! Everything's service does), so a first index takes seconds instead of minutes and also sees the folders a
+//! standard user can't list.
+//!
+//! - `SearchForm.exe --install-service` (elevated): copies the exe to `%ProgramFiles%\SearchForm` (a folder only
+//!   administrators can change, since the service runs as LocalSystem), registers and starts the service.
+//! - `SearchForm.exe --uninstall-service` (elevated): stops and removes it.
+//! - `SearchFormService.exe --service`: the service itself (started by Windows). It answers on a local pipe that
+//!   only interactive users and the system may open, and reads nothing but whole volumes it is asked about by
+//!   their `\\?\Volume{guid}\` or drive-letter name. It runs at the lowest CPU and I/O priority.
+
+use std::os::windows::io::FromRawHandle;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+};
+use windows_sys::Win32::System::Services::*;
+
+use searchform::fs::mft;
+use searchform::win::{self, wide};
+
+pub const NAME: &str = "SearchFormService";
+const DISPLAY: &str = "SearchForm fast indexing";
+const DESCRIPTION: &str = "Reads NTFS master file tables for SearchForm, so its index builds in seconds without administrator rights.";
+
+static STOP: AtomicBool = AtomicBool::new(false);
+static STATUS: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+fn set_state(state: SERVICE_STATUS_CURRENT_STATE) {
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: if state == SERVICE_RUNNING { SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN } else { 0 },
+        dwWin32ExitCode: 0,
+        dwServiceSpecificExitCode: 0,
+        dwCheckPoint: 0,
+        dwWaitHint: if state == SERVICE_RUNNING { 0 } else { 3000 },
+    };
+    // SAFETY: the handle from RegisterServiceCtrlHandlerExW.
+    unsafe { SetServiceStatus(STATUS.load(Ordering::Relaxed), &status) };
+}
+
+unsafe extern "system" fn handler(control: u32, _: u32, _: *mut core::ffi::c_void, _: *mut core::ffi::c_void) -> u32 {
+    if control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN {
+        set_state(SERVICE_STOP_PENDING);
+        STOP.store(true, Ordering::Relaxed);
+        // Wake the pipe loop, which waits for a client.
+        let p = wide(mft::PIPE);
+        // SAFETY: a throwaway connection to our own pipe.
+        unsafe {
+            let h = CreateFileW(p.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
+            if h != INVALID_HANDLE_VALUE {
+                CloseHandle(h);
+            }
+        }
+    }
+    0 // NO_ERROR
+}
+
+unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR) {
+    let name = wide(NAME);
+    // SAFETY: registering our handler for this service.
+    let h = unsafe { RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(handler), std::ptr::null()) };
+    STATUS.store(h, Ordering::Relaxed);
+    set_state(SERVICE_RUNNING);
+    crate::priority::lower();
+    win::log("service started");
+    serve_pipe();
+    win::log("service stopped");
+    set_state(SERVICE_STOPPED);
+}
+
+/// The pipe loop: one thread per client; each request is one volume.
+fn serve_pipe() {
+    // SYSTEM and administrators: everything; interactive users: read and write (connect and ask).
+    let sddl = wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated SDDL string; the descriptor is freed at the end.
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
+        win::log("service: no security descriptor; not serving");
+        return;
+    }
+    let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
+    let name = wide(mft::PIPE);
+    while !STOP.load(Ordering::Relaxed) {
+        // SAFETY: a new pipe instance with our security attributes.
+        let h = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                1 << 20,
+                1 << 20,
+                0,
+                &sa,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            win::log(&format!("service: the pipe failed ({})", unsafe { GetLastError() }));
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            continue;
+        }
+        // SAFETY: waiting for a client on our pipe.
+        let connected = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+        if STOP.load(Ordering::Relaxed) || !connected {
+            unsafe { CloseHandle(h) };
+            continue;
+        }
+        let raw = h as usize;
+        std::thread::spawn(move || {
+            let h = raw as windows_sys::Win32::Foundation::HANDLE;
+            // SAFETY: the File owns the pipe handle and closes it.
+            let mut f = unsafe { std::fs::File::from_raw_handle(h as _) };
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mft::serve(&mut f)));
+            match r {
+                Ok(Err(e)) => win::log(&format!("service: a request failed: {e}")),
+                Err(_) => win::log("service: a request panicked"),
+                _ => {}
+            }
+            unsafe {
+                FlushFileBuffers(h);
+                DisconnectNamedPipe(h);
+            }
+        });
+    }
+    // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+    unsafe { LocalFree(sd as _) };
+}
+
+/// `--service`: hands the thread to the service control manager.
+pub fn run() -> i32 {
+    let name = wide(NAME);
+    let table = [
+        SERVICE_TABLE_ENTRYW { lpServiceName: name.as_ptr() as *mut u16, lpServiceProc: Some(service_main) },
+        SERVICE_TABLE_ENTRYW { lpServiceName: std::ptr::null_mut(), lpServiceProc: None },
+    ];
+    // SAFETY: a null-terminated table; blocks until the service stops.
+    if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
+        return 1;
+    }
+    0
+}
+
+struct Handle(SC_HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: opened by OpenSCManagerW/OpenServiceW/CreateServiceW.
+            unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+}
+
+fn open_service(access: u32) -> Option<(Handle, Handle)> {
+    // SAFETY: plain SCM calls; handles closed by Handle.
+    unsafe {
+        let scm = Handle(OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT));
+        if scm.0.is_null() {
+            return None;
+        }
+        let svc = Handle(OpenServiceW(scm.0, wide(NAME).as_ptr(), access));
+        (!svc.0.is_null()).then_some((scm, svc))
+    }
+}
+
+/// Installed and running (any user may ask).
+pub fn running() -> bool {
+    let Some((_scm, svc)) = open_service(SERVICE_QUERY_STATUS) else { return false };
+    let mut st: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid service handle.
+    unsafe { QueryServiceStatus(svc.0, &mut st) != 0 && st.dwCurrentState == SERVICE_RUNNING }
+}
+
+pub fn installed() -> bool {
+    open_service(SERVICE_QUERY_STATUS).is_some()
+}
+
+fn stop_and_wait(svc: SC_HANDLE) {
+    let mut st: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid service handle.
+    unsafe {
+        ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
+        for _ in 0..100 {
+            if QueryServiceStatus(svc, &mut st) == 0 || st.dwCurrentState == SERVICE_STOPPED {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+fn program_dir() -> std::path::PathBuf {
+    std::env::var_os("ProgramW6432")
+        .or_else(|| std::env::var_os("ProgramFiles"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files"))
+        .join("SearchForm")
+}
+
+/// `--install-service` (run elevated). Exit code 0 on success.
+pub fn install() -> i32 {
+    let dir = program_dir();
+    let target = dir.join("SearchFormService.exe");
+    // SAFETY: plain SCM calls; handles closed by Handle.
+    unsafe {
+        let scm = Handle(OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS));
+        if scm.0.is_null() {
+            win::log("install-service: no access to the service manager (not elevated?)");
+            return 5;
+        }
+        let existing = Handle(OpenServiceW(scm.0, wide(NAME).as_ptr(), SERVICE_ALL_ACCESS));
+        if !existing.0.is_null() {
+            stop_and_wait(existing.0);
+        }
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::copy(win::exe_path(), &target).map(|_| ())) {
+            win::log(&format!("install-service: copying to {} failed: {e}", target.display()));
+            return 2;
+        }
+        let cmd = wide(&format!("\"{}\" --service", target.display()));
+        let svc = if existing.0.is_null() {
+            Handle(CreateServiceW(
+                scm.0,
+                wide(NAME).as_ptr(),
+                wide(DISPLAY).as_ptr(),
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                cmd.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            ))
+        } else {
+            ChangeServiceConfigW(
+                existing.0,
+                SERVICE_NO_CHANGE,
+                SERVICE_AUTO_START,
+                SERVICE_NO_CHANGE,
+                cmd.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                wide(DISPLAY).as_ptr(),
+            );
+            existing
+        };
+        if svc.0.is_null() {
+            win::log(&format!("install-service: creating the service failed ({})", GetLastError()));
+            return 3;
+        }
+        let mut desc = wide(DESCRIPTION);
+        let d = SERVICE_DESCRIPTIONW { lpDescription: desc.as_mut_ptr() };
+        ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_DESCRIPTION, (&d as *const SERVICE_DESCRIPTIONW).cast());
+        if StartServiceW(svc.0, 0, std::ptr::null()) == 0 && GetLastError() != 1056 {
+            // 1056: already running
+            win::log(&format!("install-service: starting the service failed ({})", GetLastError()));
+            return 4;
+        }
+    }
+    win::log("install-service: installed and started");
+    0
+}
+
+/// `--uninstall-service` (run elevated).
+pub fn uninstall() -> i32 {
+    // SAFETY: plain SCM calls; handles closed by Handle.
+    unsafe {
+        let scm = Handle(OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS));
+        if scm.0.is_null() {
+            return 5;
+        }
+        let svc = Handle(OpenServiceW(scm.0, wide(NAME).as_ptr(), SERVICE_ALL_ACCESS));
+        if !svc.0.is_null() {
+            stop_and_wait(svc.0);
+            DeleteService(svc.0);
+        }
+    }
+    let dir = program_dir();
+    let _ = std::fs::remove_file(dir.join("SearchFormService.exe"));
+    let _ = std::fs::remove_dir(&dir);
+    win::log("uninstall-service: removed");
+    0
+}
+
+/// Runs this exe elevated with `args` (Windows asks the user) and waits: Some(exit code), or None if the user
+/// said no or it couldn't start.
+pub fn run_elevated(args: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    let (verb, file, params) = (wide("runas"), wide(&win::exe_path().to_string_lossy()), wide(args));
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = 0; // SW_HIDE
+    // SAFETY: a filled-in SHELLEXECUTEINFOW; the process handle is closed below.
+    unsafe {
+        if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
+            return None;
+        }
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 1u32;
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+        Some(code)
+    }
+}
