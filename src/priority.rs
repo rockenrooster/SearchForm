@@ -8,30 +8,36 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use windows_sys::Win32::System::Memory::{
+    GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE, SetProcessWorkingSetSizeEx,
+};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, IDLE_PRIORITY_CLASS, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL, MEMORY_PRIORITY_VERY_LOW,
-    NORMAL_PRIORITY_CLASS, ProcessMemoryPriority, SetPriorityClass, SetProcessInformation,
+    GetCurrentProcess, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_MODE_BACKGROUND_BEGIN, PROCESS_MODE_BACKGROUND_END,
+    SetPriorityClass,
 };
 
 static LOWERED: AtomicBool = AtomicBool::new(false);
 static SWITCH: Mutex<()> = Mutex::new(());
 
 fn set(low: bool) {
-    // Not PROCESS_MODE_BACKGROUND_BEGIN (the DevFolder default): it also caps the working set at about 32 MB, so
-    // every search paged the ~1 GB index back in (measured in the tray: 100-250 ms and ~3 CPU-seconds a search,
-    // against 10-30 ms). The same priorities one by one, without the cap: idle CPU and very low memory priority
-    // for the process, very low I/O priority on the threads that read disks (`win::background_thread`).
-    let info = MEMORY_PRIORITY_INFORMATION { MemoryPriority: if low { MEMORY_PRIORITY_VERY_LOW } else { MEMORY_PRIORITY_NORMAL } };
-    // SAFETY: the pseudo-handle of this process and a struct of the size given; a failed call changes nothing.
+    // SAFETY: the pseudo-handle of this process and out-parameters; a failed call leaves things as they were.
     unsafe {
         let me = GetCurrentProcess();
-        SetPriorityClass(me, if low { IDLE_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS });
-        SetProcessInformation(
-            me,
-            ProcessMemoryPriority,
-            (&info as *const MEMORY_PRIORITY_INFORMATION).cast(),
-            std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
-        );
+        if low {
+            let (mut min, mut max, mut flags) = (0usize, 0usize, 0u32);
+            let limits = GetProcessWorkingSetSizeEx(me, &mut min, &mut max, &mut flags) != 0;
+            SetPriorityClass(me, PROCESS_MODE_BACKGROUND_BEGIN);
+            SetPriorityClass(me, IDLE_PRIORITY_CLASS);
+            // Background mode also makes 32 MB a hard maximum for the working set, so every search paged the ~1 GB
+            // index back in (measured in the tray: 100-250 ms and ~3 CPU-seconds a search, against 10-30 ms). The
+            // soft limits it replaced go back; its very low I/O and memory priority stay.
+            if limits {
+                SetProcessWorkingSetSizeEx(me, min, max, QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+            }
+        } else {
+            SetPriorityClass(me, PROCESS_MODE_BACKGROUND_END);
+            SetPriorityClass(me, NORMAL_PRIORITY_CLASS);
+        }
     }
 }
 
@@ -61,4 +67,20 @@ pub fn normal_for<T>(start: impl FnOnce() -> T) -> T {
     let r = start();
     set(true);
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::System::Memory::{GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_ENABLE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    #[test]
+    fn background_mode_leaves_no_hard_working_set_cap() {
+        super::set(true);
+        let (mut min, mut max, mut flags) = (0usize, 0usize, 0u32);
+        // SAFETY: the pseudo-handle of this process and out-parameters.
+        unsafe { GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mut min, &mut max, &mut flags) };
+        super::set(false);
+        assert_eq!(flags & QUOTA_LIMITS_HARDWS_MAX_ENABLE, 0, "hard working-set maximum of {} KB", max >> 10);
+    }
 }

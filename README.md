@@ -135,8 +135,9 @@ Explorer shows them (checked by listing the pools).
 | **All 16** | **585 ms** | **197 ms** | **3.0x** |
 
 The one search Everything wins is the empty one (everything there is): Everything hands over its sorted list as it
-is, SearchForm keeps its own current every two seconds while you search and sorts in what changed since. Run it
-yourself with both programs open: `cargo run --release --example bench`.
+is, SearchForm keeps its own current every two seconds while you search and sorts in what changed since (1 ms when
+little changed, up to about 30 ms while a drive keeps changing). Run it yourself with both programs open:
+`cargo run --release --example bench`.
 
 ## Files and uninstalling
 

@@ -2,6 +2,12 @@
 
 Each release's notes; the release workflow copies a version's section onto its GitHub release.
 
+## 0.1.0.1
+
+- In the tray SearchForm uses Windows' background mode, like the other background apps here (idle CPU, very low I/O
+  and memory priority), without the 32 MB limit on memory in use that background mode adds, so the index stays in
+  memory and searches stay fast.
+
 ## 0.1.0.0
 
 - First release: an Everything-style index of every file and folder on the fixed drives, searched as you type, with
