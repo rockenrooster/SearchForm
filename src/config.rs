@@ -66,8 +66,30 @@ fn path() -> PathBuf {
     win::data_dir().join("settings.ini")
 }
 
+/// A list of folders: each ended by `|`, which no Windows name can hold (`;`, which ended them before 0.1.0.2, can
+/// be in one).
 fn list(v: &str) -> Vec<String> {
-    v.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    let end = if v.contains('|') { '|' } else { ';' };
+    v.split(end).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+fn joined(list: &[String]) -> String {
+    list.iter().map(|s| format!("{s}|")).collect()
+}
+
+/// The text of a settings file saved by any editor: UTF-8, UTF-16 with its mark, or (bytes it can't be) whatever of
+/// it is UTF-8. False with that last one: some of it may be wrong.
+fn decode(bytes: &[u8]) -> (String, bool) {
+    let utf16 = |b: &[u8], le: bool| {
+        let w: Vec<u16> = b.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        (String::from_utf16_lossy(&w), true)
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => (String::from_utf8_lossy(rest).into_owned(), std::str::from_utf8(rest).is_ok()),
+        b => (String::from_utf8_lossy(b).into_owned(), std::str::from_utf8(b).is_ok()),
+    }
 }
 
 fn flag(v: &str) -> bool {
@@ -76,7 +98,13 @@ fn flag(v: &str) -> bool {
 
 impl Settings {
     pub fn load() -> Settings {
-        Settings::parse(&fs::read_to_string(path()).unwrap_or_default())
+        let p = path();
+        let (text, whole) = fs::read(&p).map_or((String::new(), true), |b| decode(&b));
+        if !whole {
+            // What isn't understood would be lost when the settings are saved next: keep it beside them.
+            let _ = fs::copy(&p, p.with_extension("ini.bak"));
+        }
+        Settings::parse(&text)
     }
 
     pub fn parse(text: &str) -> Settings {
@@ -162,9 +190,9 @@ impl Settings {
             put("window", format!("{x},{y},{w},{h},{}", m as i32));
         }
         put("filter", self.filter.to_string());
-        put("skip", self.index.skip.join(";"));
-        put("folders", self.index.folders.join(";"));
-        put("exclude", self.index.exclude.join(";"));
+        put("skip", joined(&self.index.skip));
+        put("folders", joined(&self.index.folders));
+        put("exclude", joined(&self.index.exclude));
         put("removable", b(self.index.removable).into());
         put("history", self.history.join("\u{1f}"));
         for (name, search) in &self.bookmarks {
@@ -202,9 +230,15 @@ mod tests {
             ..Default::default()
         };
         s.index.skip = vec!["E:".into()];
-        s.index.exclude = vec![r"C:\Windows\WinSxS".into(), r"D:\tmp".into()];
+        s.index.exclude = vec![r"C:\Windows\WinSxS".into(), r"D:\tmp".into(), r"D:\a;b".into()];
         assert_eq!(Settings::parse(&s.render()), s);
+        assert_eq!(Settings::parse("exclude = C:\\a;D:\\b").index.exclude, [r"C:\a", r"D:\b"], "as saved before 0.1.0.2");
         assert_eq!(Settings::parse("garbage\nsort = nonsense\ncolumns = x"), Settings { columns: vec![(Col::Name, 260)], ..Settings::default() });
+        // Saved by other editors.
+        let wide: Vec<u8> = [0xFF, 0xFE].into_iter().chain("history = a\u{e9}b".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(decode(&wide), ("history = a\u{e9}b".to_string(), true));
+        assert_eq!(decode(b"\xEF\xBB\xBFfilter = 2").0, "filter = 2");
+        assert!(!decode(b"history = a\xE9b").1, "ANSI");
         // Name comes first even when the file says otherwise.
         assert_eq!(Settings::parse("columns = path:300,name:200").columns, vec![(Col::Name, 200), (Col::Path, 300)]);
     }

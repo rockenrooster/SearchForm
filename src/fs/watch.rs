@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+    CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_RENAMED_NEW_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
     FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
     FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING, ReadDirectoryChangesW,
@@ -17,8 +17,10 @@ use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use super::scan::long_path;
 
 pub enum Change {
-    /// These folders' contents changed (full paths).
-    Folders(Vec<String>),
+    /// The watch is on (again): what happened before it isn't seen.
+    Started,
+    /// These folders' contents changed, and these items were made or renamed into their name (full paths).
+    Folders(Vec<String>, Vec<String>),
     /// Changes were lost: list the whole root again.
     Overflow,
 }
@@ -52,6 +54,7 @@ pub fn watch(root: &str, stop: &AtomicBool, on_change: &dyn Fn(Change)) -> bool 
         | FILE_NOTIFY_CHANGE_CREATION;
     let base = root.trim_end_matches('\\').to_string();
     let mut ok = true;
+    let mut started_once = false;
     while !stop.load(Ordering::Relaxed) {
         let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
         ov.hEvent = event;
@@ -62,6 +65,10 @@ pub fn watch(root: &str, stop: &AtomicBool, on_change: &dyn Fn(Change)) -> bool 
         if started == 0 {
             ok = false;
             break;
+        }
+        if !started_once {
+            started_once = true;
+            on_change(Change::Started);
         }
         let mut got = 0u32;
         loop {
@@ -92,16 +99,20 @@ pub fn watch(root: &str, stop: &AtomicBool, on_change: &dyn Fn(Change)) -> bool 
         }
         // SAFETY: the system wrote a FILE_NOTIFY_INFORMATION chain of `got` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, got as usize) };
-        let mut folders = Vec::new();
+        let (mut folders, mut fresh) = (Vec::new(), Vec::new());
         let mut off = 0usize;
         while off + 12 <= bytes.len() {
             let next = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+            let action = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
             let len = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap()) as usize;
             if off + 12 + len > bytes.len() {
                 break;
             }
             let name: Vec<u16> = bytes[off + 12..off + 12 + len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             let rel = String::from_utf16_lossy(&name);
+            if action == FILE_ACTION_ADDED || action == FILE_ACTION_RENAMED_NEW_NAME {
+                fresh.push(format!("{base}\\{rel}"));
+            }
             let parent = match rel.rfind('\\') {
                 Some(i) => format!("{base}\\{}", &rel[..i]),
                 None => base.clone(),
@@ -114,7 +125,7 @@ pub fn watch(root: &str, stop: &AtomicBool, on_change: &dyn Fn(Change)) -> bool 
         }
         folders.sort();
         folders.dedup();
-        on_change(Change::Folders(folders));
+        on_change(Change::Folders(folders, fresh));
     }
     // SAFETY: opened above.
     unsafe {

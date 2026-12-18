@@ -162,6 +162,11 @@ pub fn is_link(attr: u32, tag: u32) -> bool {
     attr & ATTR_REPARSE != 0 && (tag == 0 || tag & 0x2000_0000 != 0)
 }
 
+/// `PoolPart.<guid>`: a DrivePool member's folder at a volume's root, whose files show through the pool instead.
+pub fn is_pool_part(name: &[u8]) -> bool {
+    name.len() > 9 && name[..9].eq_ignore_ascii_case(b"PoolPart.")
+}
+
 /// Is this item a folder the walk goes into (not a junction or link)?
 pub fn descend(it: &Item) -> bool {
     it.meta.attr & ATTR_DIR != 0 && !it.link
@@ -173,6 +178,13 @@ pub struct Tree {
     pub listings: Vec<Listing>,
     pub entries: u64,
     pub failed: u64,
+}
+
+impl Tree {
+    /// Nothing at all could be read: an offline share, a drive that went away, no access.
+    pub fn unread(&self) -> bool {
+        self.entries == 0 && self.failed > 0
+    }
 }
 
 /// Joins several trees of the same folder (a pool's members) into one: folders with the same name (any case)
@@ -262,6 +274,7 @@ pub fn walk(root: &[u8], threads: usize, cancel: &AtomicBool, progress: &AtomicU
         let handles: Vec<_> = (0..threads)
             .map(|_| {
                 s.spawn(|| {
+                    crate::win::background_thread();
                     let mut mine = Vec::new();
                     let mut buf = Vec::new();
                     let mut children = Vec::new();
@@ -364,16 +377,11 @@ pub fn add_tree(idx: &mut Index, parent: u32, tree: &Tree) -> usize {
     for e in (start..idx.len()).rev() {
         let p = idx.parent[e];
         if p != NONE && (p as usize) >= start {
-            idx.size[p as usize] += idx.size[e];
+            idx.set_size(p, idx.size(p) + idx.size(e as u32));
         }
     }
-    let total: u64 = (start..idx.len()).filter(|&e| idx.parent[e] == parent).map(|e| idx.size[e]).sum();
-    let mut p = parent;
-    while p != NONE {
-        idx.size[p as usize] += total;
-        idx.sorts.touch_size(p as usize);
-        p = idx.parent[p as usize];
-    }
+    let total: u64 = (start..idx.len()).filter(|&e| idx.parent[e] == parent).map(|e| idx.size(e as u32)).sum();
+    idx.add_to_ancestors(parent, total as i64);
     // push_raw prepends, so each new folder's child list is in reverse name order; that's fine for lookups.
     added
 }
@@ -405,9 +413,9 @@ mod tests {
         assert_eq!(paths[3], format!("{root}\\a\\b\\x.txt"));
         assert_eq!(paths[4], format!("{root}\\a\\y.bin"));
         assert_eq!(paths[5], format!("{root}\\Z \u{e9}t\u{e9}.txt"));
-        assert_eq!(idx.size[r as usize], 1005);
-        assert_eq!(idx.size[1], 1005);
-        assert_eq!(idx.size[2], 5);
+        assert_eq!(idx.size(r), 1005);
+        assert_eq!(idx.size(1), 1005);
+        assert_eq!(idx.size(2), 5);
         assert!(list_dir(format!("{root}\\missing").as_bytes(), &mut Vec::new()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -484,8 +492,8 @@ mod tests {
             ]
         );
         let dup = idx.lookup("P:\\Shared\\Sub\\dup.bin").unwrap();
-        assert_eq!(idx.size[dup as usize], 5, "the newest copy wins");
-        assert_eq!(idx.size[r as usize], 1 + 2 + 5);
+        assert_eq!(idx.size(dup), 5, "the newest copy wins");
+        assert_eq!(idx.size(r), 1 + 2 + 5);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

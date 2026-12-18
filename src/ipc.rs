@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use searchform::engine::{Engine, Query};
 use searchform::index::sort::SortKey;
-use searchform::index::{ATTR_DIR, Index, NONE};
+use searchform::index::{Index, NONE, filetime};
 use searchform::search::Mods;
 use searchform::win::{self, wide};
 
@@ -156,11 +156,11 @@ fn reply2(idx: &Index, ids: &[u32], total: usize, offset: u32, request: u32, sor
                 REQUEST_PATH => push_counted(&mut data, &folder_w(idx, id)),
                 REQUEST_FULL_PATH => push_counted(&mut data, &full_w(idx, id)),
                 REQUEST_EXTENSION => push_counted(&mut data, &ext_w(idx, id)),
-                REQUEST_SIZE => push_u64(&mut data, if idx.attr[i] & ATTR_DIR != 0 && idx.parent[i] == NONE { u64::MAX } else { idx.size[i] }),
-                REQUEST_DATE_CREATED => push_u64(&mut data, idx.ctime[i]),
-                REQUEST_DATE_MODIFIED => push_u64(&mut data, idx.mtime[i]),
+                REQUEST_SIZE => push_u64(&mut data, if idx.is_dir(id) && idx.parent[i] == NONE { u64::MAX } else { idx.size(id) }),
+                REQUEST_DATE_CREATED => push_u64(&mut data, filetime(idx.ctime[i])),
+                REQUEST_DATE_MODIFIED => push_u64(&mut data, filetime(idx.mtime[i])),
                 REQUEST_DATE_ACCESSED | REQUEST_DATE_RUN | REQUEST_DATE_RECENTLY_CHANGED => push_u64(&mut data, u64::MAX),
-                REQUEST_ATTRIBUTES => push_u32(&mut data, idx.attr[i]),
+                REQUEST_ATTRIBUTES => push_u32(&mut data, idx.attr(id)),
                 REQUEST_FILE_LIST_FILE_NAME => push_counted(&mut data, &[]),
                 REQUEST_RUN_COUNT => push_u32(&mut data, 0),
                 REQUEST_HIGHLIGHTED_FILE_NAME => push_counted(&mut data, &unhighlighted(&name_w(idx, id))),
@@ -246,7 +246,9 @@ fn answer(hwnd: HWND, kind: usize, data: &[u8]) -> bool {
     let q = Query { text, filter: String::new(), mods: mods_of(flags), sort: key, desc };
     let r = engine.search(&q);
     let idx = engine.index.read().unwrap_or_else(|p| p.into_inner());
-    if idx.epoch != r.epoch {
+    // The index was replaced in between (a client asks again). A search that can't be read finds nothing: an error
+    // would look to the client as if Everything weren't running.
+    if r.error.is_none() && idx.epoch != r.epoch {
         return false;
     }
     let start = (offset as usize).min(r.ids.len());

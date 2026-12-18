@@ -61,27 +61,22 @@ Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#ExeName}"
 
 [Registry]
-; Start with Windows: only set on a first install, so an update never turns back on what the user turned off in
-; SearchForm's settings (which edit this same value).
+; Start with Windows: as ticked when Setup is run by hand; never by a silent update, which would turn back on what
+; the user turned off in SearchForm's settings (which edit this same value).
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; \
-    ValueData: """{app}\{#ExeName}"" --autostart"; Tasks: startup; Check: IsFirstInstall
+    ValueData: """{app}\{#ExeName}"" --autostart"; Tasks: startup; Check: TasksApply
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "{#AppName}"; \
+    Flags: deletevalue; Tasks: not startup; Check: TasksApply
 
 [Run]
 ; The service before the first start, so the first index is read from the MFT (seconds) rather than folder by folder.
 Filename: "{app}\{#ExeName}"; Parameters: "--install-service"; Verb: "runas"; Flags: shellexec waituntilterminated skipifsilent; \
-    Tasks: service; Check: IsFirstInstall; StatusMsg: "Installing the fast indexing service..."
+    Tasks: service; Check: TasksApply; StatusMsg: "Installing the fast indexing service..."
 Filename: "{app}\{#ExeName}"; Description: "Start {#AppName} now"; Flags: nowait postinstall skipifsilent
 ; After a silent update: back in the tray, with a pop-up saying it was updated. A silent first install starts it
 ; quietly.
 Filename: "{app}\{#ExeName}"; Parameters: "--updated"; Flags: nowait skipifnotsilent; Check: IsUpdate
 Filename: "{app}\{#ExeName}"; Parameters: "--autostart"; Flags: nowait skipifnotsilent; Check: IsFirstInstall
-
-[UninstallRun]
-; Close a running copy first (--quit waits until it has exited).
-Filename: "{app}\{#ExeName}"; Parameters: "--quit"; Flags: runhidden waituntilterminated; RunOnceId: "QuitSearchForm"
-; The service, if it was installed (asks for administrator approval).
-Filename: "{app}\{#ExeName}"; Parameters: "--uninstall-service"; Verb: "runas"; Flags: shellexec waituntilterminated; \
-    Check: ServiceInstalled; RunOnceId: "RemoveSearchFormService"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{userappdata}\{#AppName}\Updates"
@@ -109,6 +104,12 @@ begin
   Result := WasInstalled;
 end;
 
+// The ticks count on a first install, and when someone runs Setup again (and sees them); not in a silent update.
+function TasksApply: Boolean;
+begin
+  Result := not WasInstalled or not WizardSilent;
+end;
+
 function ServiceInstalled: Boolean;
 begin
   Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\SearchFormService');
@@ -116,7 +117,18 @@ end;
 
 // Settings (%APPDATA%\SearchForm) stay; only the start-up entry, which points at the removed exe, goes.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
 begin
+  // Before the files go: the running copy (--quit waits until it has exited), then the service if there is one
+  // (asks for administrator approval). Here and not in [UninstallRun], whose Check is asked when installing: the
+  // service of a first install came after that, and stayed behind.
+  if CurUninstallStep = usUninstall then
+  begin
+    Exec(ExpandConstant('{app}\{#ExeName}'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    if ServiceInstalled then
+      ShellExec('runas', ExpandConstant('{app}\{#ExeName}'), '--uninstall-service', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  end;
   if CurUninstallStep = usPostUninstall then
   begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#AppName}');

@@ -2,17 +2,24 @@
 //! window, announcing a new version once, and installing it (download, verify, run the installer silently; it
 //! starts SearchForm again with `--updated`).
 
-use std::sync::{Arc, OnceLock};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONINFORMATION, MB_OK, PostMessageW, SW_SHOWNORMAL, SetTimer};
+use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONINFORMATION, MB_OK, PostMessageW, SetTimer};
 
 use super::{INSTALLER_ARGUMENTS, UpdateCheckResult, UpdateService, Version};
 use crate::ui::{self, WM_UPDATE, with_app};
-use searchform::win::{self, wide};
+use searchform::win;
 
 pub const TIMER_UPDATE: usize = 50;
+
+/// An update is being downloaded (or is about to be installed): a second click waits for the first.
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+/// The installer to run when SearchForm has exited (see [`run_installer`]).
+static INSTALLER: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 fn service() -> &'static UpdateService {
     static S: OnceLock<UpdateService> = OnceLock::new();
@@ -67,6 +74,7 @@ pub fn on_result(hwnd: HWND, kind: WPARAM, lparam: LPARAM) {
         // SAFETY: posted by `post` with this type for kinds 0 and 2.
         let r = *unsafe { Box::from_raw(lparam as *mut Option<Arc<UpdateCheckResult>>) };
         let Some(r) = r else { return };
+        let hwnd = ui::options::window().unwrap_or(hwnd);
         if kind == 2 {
             let text = if r.can_download {
                 format!("SearchForm {} is available. Install it from the Help menu.", r.latest_version.map(|v| v.to_string()).unwrap_or_default())
@@ -76,7 +84,10 @@ pub fn on_result(hwnd: HWND, kind: WPARAM, lparam: LPARAM) {
             ui::message_box(hwnd, &text, MB_OK | if r.failed { MB_ICONERROR } else { MB_ICONINFORMATION });
         }
         let announce = with_app(|a| {
-            a.update = Some((*r).clone());
+            // A failed check (offline) says nothing about an update found before.
+            if !(r.failed && a.update.as_ref().is_some_and(|u| u.can_download)) {
+                a.update = Some((*r).clone());
+            }
             let v = r.latest_version.map(|v| v.to_string()).unwrap_or_default();
             let new = r.can_download && a.settings.announced_update != v;
             if new {
@@ -93,29 +104,43 @@ pub fn on_result(hwnd: HWND, kind: WPARAM, lparam: LPARAM) {
         unsafe { windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, std::ptr::null(), 0) };
     } else {
         // SAFETY: posted by `install_from_ui` with this type for kind 1.
-        let r = *unsafe { Box::from_raw(lparam as *mut Result<std::path::PathBuf, String>) };
+        let r = *unsafe { Box::from_raw(lparam as *mut Result<PathBuf, String>) };
         match r {
+            // Run when SearchForm is gone: it saves the index first, and Setup gives up on a file in use after a
+            // few seconds.
             Ok(setup) => {
-                let (file, args) = (wide(&setup.to_string_lossy()), wide(INSTALLER_ARGUMENTS));
-                // SAFETY: NUL-terminated strings; the installer closes and restarts SearchForm.
-                let ok = crate::priority::normal_for(|| unsafe {
-                    ShellExecuteW(std::ptr::null_mut(), std::ptr::null(), file.as_ptr(), args.as_ptr(), std::ptr::null(), SW_SHOWNORMAL) as isize > 32
-                });
-                if ok {
-                    ui::quit(hwnd);
-                } else {
-                    ui::message_box(hwnd, "The update installer didn't start.", MB_OK | MB_ICONERROR);
-                }
+                *INSTALLER.lock().unwrap_or_else(|p| p.into_inner()) = Some(setup);
+                ui::quit(hwnd);
             }
             Err(e) => {
+                INSTALLING.store(false, Ordering::Relaxed);
                 ui::message_box(hwnd, &format!("The update couldn't be installed: {e}"), MB_OK | MB_ICONERROR);
             }
         }
     }
 }
 
-/// Downloads and checks the newer installer, then runs it.
+/// Starts the downloaded installer, as the last thing SearchForm does (Setup starts it again). If it won't start,
+/// SearchForm starts again as it was, with a message.
+pub fn run_installer() {
+    let Some(setup) = INSTALLER.lock().unwrap_or_else(|p| p.into_inner()).take() else { return };
+    let Err(e) = std::process::Command::new(&setup).raw_arg(INSTALLER_ARGUMENTS).spawn() else { return };
+    win::log(&format!("the installer {} didn't start: {e}", setup.display()));
+    ui::message_box(std::ptr::null_mut(), &format!("The update installer didn't start: {e}"), MB_OK | MB_ICONERROR);
+    let _ = std::process::Command::new(win::exe_path()).spawn();
+}
+
+/// Downloads and checks the newer installer, then runs it. (A copy of SearchForm.exe run on its own, without Setup,
+/// opens the download page instead: Setup would install a second SearchForm beside it.)
 pub fn install_from_ui(hwnd: HWND) {
+    if !win::exe_path().with_file_name("unins000.exe").exists() {
+        ui::shell::open(hwnd, "https://github.com/rockenrooster/SearchForm/releases/latest");
+        return;
+    }
+    if INSTALLING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    ui::tray::notify(hwnd, "SearchForm update", "Downloading the update; SearchForm restarts when it is installed.");
     let h = hwnd as usize;
     std::thread::spawn(move || {
         let dir = win::data_dir().join("Updates");

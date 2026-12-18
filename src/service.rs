@@ -10,12 +10,17 @@
 //!   their `\\?\Volume{guid}\` or drive-letter name. It runs at the lowest CPU and I/O priority.
 
 use std::os::windows::io::FromRawHandle;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_READ, GetLastError, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+    SECURITY_SQOS_PRESENT,
+};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
@@ -30,6 +35,11 @@ const DISPLAY: &str = "SearchForm fast indexing";
 const DESCRIPTION: &str = "Reads NTFS master file tables for SearchForm, so its index builds in seconds without administrator rights.";
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Requests answered now (pipe handle, since when). At most MOST at once (a drive's answer can take a gigabyte),
+/// and one that doesn't read its answer for SLOW is cut off to make room.
+static CLIENTS: Mutex<Vec<(usize, Instant)>> = Mutex::new(Vec::new());
+const MOST: usize = 8;
+const SLOW: Duration = Duration::from_secs(600);
 static STATUS: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 fn set_state(state: SERVICE_STATUS_CURRENT_STATE) {
@@ -50,17 +60,38 @@ unsafe extern "system" fn handler(control: u32, _: u32, _: *mut core::ffi::c_voi
     if control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN {
         set_state(SERVICE_STOP_PENDING);
         STOP.store(true, Ordering::Relaxed);
-        // Wake the pipe loop, which waits for a client.
-        let p = wide(mft::PIPE);
-        // SAFETY: a throwaway connection to our own pipe.
-        unsafe {
-            let h = CreateFileW(p.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
-            if h != INVALID_HANDLE_VALUE {
-                CloseHandle(h);
-            }
-        }
+        wake(mft::PIPE);
     }
     0 // NO_ERROR
+}
+
+/// Wakes the pipe loop, which waits for a client, with a connection that asks nothing (and lets whoever holds the
+/// pipe see no more than who this is).
+fn wake(pipe: &str) {
+    let p = wide(pipe);
+    // SAFETY: a throwaway connection, closed here.
+    unsafe {
+        let h = CreateFileW(p.as_ptr(), GENERIC_READ, 0, std::ptr::null(), OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, std::ptr::null_mut());
+        if h != INVALID_HANDLE_VALUE {
+            CloseHandle(h);
+        }
+    }
+}
+
+/// Is there room for one more request? If not, the slowest goes when it has been at it for too long.
+fn room() -> bool {
+    let mut clients = CLIENTS.lock().unwrap_or_else(|p| p.into_inner());
+    if clients.len() < MOST {
+        return true;
+    }
+    let slow = clients.iter().enumerate().filter(|(_, c)| c.1.elapsed() > SLOW).min_by_key(|(_, c)| c.1).map(|(i, _)| i);
+    if let Some(i) = slow {
+        // SAFETY: its thread takes itself off this list, under this lock, before it closes the handle.
+        unsafe { DisconnectNamedPipe(clients[i].0 as _) };
+        clients.remove(i);
+        return true;
+    }
+    false
 }
 
 unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR) {
@@ -78,8 +109,9 @@ unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR)
 
 /// The pipe loop: one thread per client; each request is one volume.
 fn serve_pipe(pipe: &str) {
-    // SYSTEM and administrators: everything; interactive users: read and write (connect and ask).
-    let sddl = wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
+    // SYSTEM, administrators and the pipe's owner: everything; interactive users: connect, ask and read the answer, but not add
+    // instances of the pipe (GRGW would: the right to write includes it) that could answer in the service's place.
+    let sddl = wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12019b;;;IU)");
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: a NUL-terminated SDDL string; the descriptor is freed at the end.
     if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
@@ -88,32 +120,61 @@ fn serve_pipe(pipe: &str) {
     }
     let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
     let name = wide(pipe);
+    // SAFETY: a new pipe instance with our security attributes.
+    let create = |first: u32| unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_DUPLEX | first,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            1 << 20,
+            1 << 20,
+            0,
+            &sa,
+        )
+    };
+    // The first instance must be the first of its name: a pipe someone else made before isn't the service's.
+    let mut first = FILE_FLAG_FIRST_PIPE_INSTANCE;
+    let mut next = INVALID_HANDLE_VALUE;
     while !STOP.load(Ordering::Relaxed) {
-        // SAFETY: a new pipe instance with our security attributes.
-        let h = unsafe {
-            CreateNamedPipeW(
-                name.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
-                1 << 20,
-                1 << 20,
-                0,
-                &sa,
-            )
-        };
-        if h == INVALID_HANDLE_VALUE {
-            win::log(&format!("service: the pipe failed ({})", unsafe { GetLastError() }));
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            continue;
+        if next == INVALID_HANDLE_VALUE {
+            next = create(first);
+            if next == INVALID_HANDLE_VALUE {
+                win::log(&format!("service: the pipe failed ({})", unsafe { GetLastError() }));
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+            first = 0;
         }
+        let h = next;
         // SAFETY: waiting for a client on our pipe.
         let connected = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+        // The next one before this client is served: were there none, others would find no pipe, not a busy one.
+        next = create(0);
         if STOP.load(Ordering::Relaxed) || !connected {
             unsafe { CloseHandle(h) };
             continue;
         }
+        let until = Instant::now() + Duration::from_secs(10);
+        while !room() {
+            if STOP.load(Ordering::Relaxed) || Instant::now() > until {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let raw = h as usize;
+        {
+            let mut clients = CLIENTS.lock().unwrap_or_else(|p| p.into_inner());
+            if clients.len() >= MOST {
+                win::log("service: too many requests at once; one turned away");
+                drop(clients);
+                // SAFETY: not handed to a thread yet. (The app lists folders instead.)
+                unsafe { DisconnectNamedPipe(h) };
+                unsafe { CloseHandle(h) };
+                continue;
+            }
+            clients.push((raw, Instant::now()));
+        }
         std::thread::spawn(move || {
             // Very low I/O priority for the volume read.
             win::background_thread();
@@ -126,11 +187,15 @@ fn serve_pipe(pipe: &str) {
                 Err(_) => win::log("service: a request panicked"),
                 _ => {}
             }
+            CLIENTS.lock().unwrap_or_else(|p| p.into_inner()).retain(|c| c.0 != raw);
             unsafe {
                 FlushFileBuffers(h);
                 DisconnectNamedPipe(h);
             }
         });
+    }
+    if next != INVALID_HANDLE_VALUE {
+        unsafe { CloseHandle(next) };
     }
     // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
     unsafe { LocalFree(sd as _) };
@@ -183,6 +248,13 @@ pub fn running() -> bool {
 
 pub fn installed() -> bool {
     open_service(SERVICE_QUERY_STATUS).is_some()
+}
+
+/// Installed by an earlier version of SearchForm (its exe is a copy of SearchForm's then; updating SearchForm, which
+/// needs no administrator, can't replace it).
+pub fn outdated() -> bool {
+    let (Ok(theirs), Ok(ours)) = (std::fs::read(program_dir().join("SearchFormService.exe")), std::fs::read(win::exe_path())) else { return false };
+    installed() && theirs != ours
 }
 
 fn stop_and_wait(svc: SC_HANDLE) {
@@ -363,14 +435,7 @@ mod tests {
         }
         let refused = mft::read_via_pipe(&pipe, r"C:\Windows");
         STOP.store(true, Ordering::Relaxed);
-        // Wake the loop so it sees STOP.
-        let p = wide(&pipe);
-        unsafe {
-            let h = CreateFileW(p.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
-            if h != INVALID_HANDLE_VALUE {
-                CloseHandle(h);
-            }
-        }
+        wake(&pipe); // so the loop sees STOP
         server.join().unwrap();
         let Err(err) = answer.expect("the pipe answered") else { panic!("read a volume that doesn't exist") };
         assert!(err.to_string().contains("SearchForm service"), "{err}");

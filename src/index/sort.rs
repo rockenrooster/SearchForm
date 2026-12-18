@@ -7,6 +7,7 @@
 
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::sync::Arc;
 
 use rayon::prelude::*;
@@ -49,15 +50,108 @@ impl SortKey {
     }
 }
 
+/// Entry ids in 3 bytes each (4 from 16.8 million entries on): the four orders are a fifth of the index.
+#[derive(Default, Clone, PartialEq, Debug)]
+pub struct Packed {
+    /// One byte longer than the ids, so that any id can be read as 4 bytes.
+    bytes: Vec<u8>,
+    len: usize,
+    wide: bool,
+}
+
+impl Packed {
+    /// `n`: how many entries there are (every id is below it).
+    pub fn new(ids: impl ExactSizeIterator<Item = u32>, n: usize) -> Packed {
+        let (len, wide) = (ids.len(), n > 1 << 24);
+        let w = 3 + wide as usize;
+        let mut bytes = Vec::with_capacity(len * w + 1);
+        for e in ids {
+            bytes.extend_from_slice(&e.to_le_bytes()[..w]);
+        }
+        bytes.push(0);
+        Packed { bytes, len, wide }
+    }
+
+    /// From the index file: `len` ids in 3 (`wide`: 4) bytes each.
+    pub fn read(r: &mut impl std::io::Read, len: usize, wide: bool) -> std::io::Result<Packed> {
+        let mut bytes = vec![0; len * (3 + wide as usize) + 1];
+        let end = bytes.len() - 1;
+        r.read_exact(&mut bytes[..end])?;
+        Ok(Packed { bytes, len, wide })
+    }
+
+    /// The ids' bytes as [`Packed::read`] takes them, and whether they are 4 each.
+    pub fn as_bytes(&self) -> (&[u8], bool) {
+        (&self.bytes[..self.len * self.width()], self.wide)
+    }
+
+    pub fn max(&self) -> Option<u32> {
+        let mut max = None;
+        self.each(0..self.len, |e| max = max.max(Some(e)));
+        max
+    }
+
+    #[inline]
+    fn width(&self) -> usize {
+        3 + self.wide as usize
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> u32 {
+        let p = i * self.width();
+        let v = u32::from_le_bytes(self.bytes[p..p + 4].try_into().unwrap());
+        if self.wide { v } else { v & 0xFF_FFFF }
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
+        (0..self.len).map(|i| self.get(i))
+    }
+
+    /// `f` on each id of `range`, in order.
+    #[inline]
+    fn each(&self, range: Range<usize>, mut f: impl FnMut(u32)) {
+        let w = self.width();
+        let bytes = &self.bytes[range.start * w..range.end * w];
+        let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        if self.wide {
+            return bytes.chunks_exact(4).for_each(|b| f(word(b)));
+        }
+        // Four ids from three words: every result filtered by name order goes through here.
+        let four = bytes.chunks_exact(12);
+        let last = four.remainder();
+        for b in four {
+            let (x, y, z) = (word(&b[0..4]), word(&b[4..8]), word(&b[8..12]));
+            f(x & 0xFF_FFFF);
+            f(x >> 24 | (y & 0xFFFF) << 8);
+            f(y >> 16 | (z & 0xFF) << 16);
+            f(z >> 8);
+        }
+        last.chunks_exact(3).for_each(|b| f(u32::from_le_bytes([b[0], b[1], b[2], 0])));
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Order {
     /// Shared with results that are the whole order (an empty search hands it out without copying).
-    pub ids: Arc<Vec<u32>>,
+    pub ids: Arc<Packed>,
     pub upto: u32,
     pub stale: Bits,
 }
 
 impl Order {
+    /// The order of every one of `n` entries.
+    pub fn new(ids: Vec<u32>, n: usize) -> Order {
+        Order { ids: Arc::new(Packed::new(ids.into_iter(), n)), upto: n as u32, stale: Bits::new(n) }
+    }
+
     fn touch(&mut self, e: usize) {
         if e < self.upto as usize {
             self.stale.set(e);
@@ -77,7 +171,7 @@ impl Sorts {
     /// After `compact`: entries are in path order already; the other orders are built later.
     pub fn path_ordered(n: usize) -> Sorts {
         Sorts {
-            path: Order { ids: Arc::new((0..n as u32).collect()), upto: n as u32, stale: Bits::new(n) },
+            path: Order { ids: Arc::new(Packed::new(0..n as u32, n)), upto: n as u32, stale: Bits::new(n) },
             ..Default::default()
         }
     }
@@ -142,7 +236,7 @@ pub fn build(idx: &Index, keys: &[SortKey]) -> Vec<(SortKey, Order)> {
                 sort_ids(idx, &mut ids, key);
                 ids
             };
-            (key, Order { ids: Arc::new(ids), upto: n as u32, stale: Bits::new(n) })
+            (key, Order::new(ids, n))
         })
         .collect()
 }
@@ -162,7 +256,7 @@ pub fn fold(idx: &Index, key: SortKey) -> Option<Order> {
         sort_ids(idx, &mut extra, key);
         merge(idx, key, &main, &extra)
     };
-    Some(Order { ids: Arc::new(ids), upto: n as u32, stale: Bits::new(n) })
+    Some(Order::new(ids, n))
 }
 
 /// Every live entry, depth first, each folder's children by name.
@@ -204,10 +298,10 @@ fn cmp_by(idx: &Index, key: SortKey, a: u32, b: u32) -> Ordering {
     let tie = || a.cmp(&b);
     match key {
         SortKey::Name => cmp_name(idx.name(a), idx.name(b)).then_with(tie),
-        SortKey::Size => idx.size[i].cmp(&idx.size[j]).then_with(tie),
+        SortKey::Size => idx.size(a).cmp(&idx.size(b)).then_with(tie),
         SortKey::Mtime => idx.mtime[i].cmp(&idx.mtime[j]).then_with(tie),
         SortKey::Ctime => idx.ctime[i].cmp(&idx.ctime[j]).then_with(tie),
-        SortKey::Attr => idx.attr[i].cmp(&idx.attr[j]).then_with(tie),
+        SortKey::Attr => idx.attr(a).cmp(&idx.attr(b)).then_with(tie),
         SortKey::Ext => {
             let (na, nb) = (idx.name(a), idx.name(b));
             let ea = if idx.is_dir(a) { &b""[..] } else { ext_of(na) };
@@ -228,10 +322,10 @@ fn cmp_by(idx: &Index, key: SortKey, a: u32, b: u32) -> Ordering {
 pub fn fix_ties(idx: &Index, ids: &mut [u32], key: SortKey) {
     let same = |a: u32, b: u32| match key {
         SortKey::Name => idx.name(a) == idx.name(b),
-        SortKey::Size => idx.size[a as usize] == idx.size[b as usize],
+        SortKey::Size => idx.size(a) == idx.size(b),
         SortKey::Mtime => idx.mtime[a as usize] == idx.mtime[b as usize],
         SortKey::Ctime => idx.ctime[a as usize] == idx.ctime[b as usize],
-        SortKey::Attr => idx.attr[a as usize] == idx.attr[b as usize],
+        SortKey::Attr => idx.attr(a) == idx.attr(b),
         SortKey::Path | SortKey::Ext => false,
     };
     let mut i = 0;
@@ -247,13 +341,26 @@ pub fn fix_ties(idx: &Index, ids: &mut [u32], key: SortKey) {
     }
 }
 
+/// Sorts ids by `key` then id. Few enough: with each key read once, up front; building a whole order would need 16
+/// bytes per entry for that, so it reads keys as it compares.
+fn sort_by<K: Ord + Copy + Send + Sync>(ids: &mut [u32], key: impl Fn(u32) -> K + Sync) {
+    if ids.len() > 1 << 20 {
+        return ids.par_sort_unstable_by_key(|&e| (key(e), e));
+    }
+    let mut keyed: Vec<(K, u32)> = ids.par_iter().map(|&e| (key(e), e)).collect();
+    keyed.par_sort_unstable();
+    for (d, (_, e)) in ids.iter_mut().zip(keyed) {
+        *d = e;
+    }
+}
+
 /// Sorts entry ids by `key` (ascending), in parallel.
 pub fn sort_ids(idx: &Index, ids: &mut [u32], key: SortKey) {
     match key {
-        SortKey::Size => ids.par_sort_unstable_by_key(|&e| (idx.size[e as usize], e)),
-        SortKey::Mtime => ids.par_sort_unstable_by_key(|&e| (idx.mtime[e as usize], e)),
-        SortKey::Ctime => ids.par_sort_unstable_by_key(|&e| (idx.ctime[e as usize], e)),
-        SortKey::Attr => ids.par_sort_unstable_by_key(|&e| (idx.attr[e as usize], e)),
+        SortKey::Size => sort_by(ids, |e| idx.size(e)),
+        SortKey::Mtime => sort_by(ids, |e| idx.mtime[e as usize]),
+        SortKey::Ctime => sort_by(ids, |e| idx.ctime[e as usize]),
+        SortKey::Attr => sort_by(ids, |e| idx.attr(e)),
         SortKey::Name => {
             // An 8-byte lowercase prefix settles most comparisons without touching the names again.
             let mut keyed: Vec<(u64, u32)> = ids.par_iter().map(|&e| (prefix_key(idx.name(e)), e)).collect();
@@ -294,29 +401,55 @@ fn prefix_key(name: &[u8]) -> u64 {
 /// descending sort.
 #[derive(Clone, Default)]
 pub struct Ids {
-    v: Arc<Vec<u32>>,
+    v: Held,
     rev: bool,
     /// In index order, not sorted yet (see [`ordered_for_search`]).
     unsorted: bool,
 }
 
+#[derive(Clone)]
+enum Held {
+    Own(Arc<Vec<u32>>),
+    /// The index's own order.
+    Order(Arc<Packed>),
+}
+
+impl Default for Held {
+    fn default() -> Held {
+        Held::Own(Arc::default())
+    }
+}
+
 impl Ids {
+    fn own(v: Vec<u32>, rev: bool, unsorted: bool) -> Ids {
+        Ids { v: Held::Own(Arc::new(v)), rev, unsorted }
+    }
+
     pub fn unsorted(&self) -> bool {
         self.unsorted
     }
 
     pub fn len(&self) -> usize {
-        self.v.len()
+        match &self.v {
+            Held::Own(v) => v.len(),
+            Held::Order(p) => p.len(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.v.is_empty()
+        self.len() == 0
     }
 
     #[inline]
     pub fn get(&self, row: usize) -> Option<u32> {
-        let n = self.v.len();
-        (row < n).then(|| if self.rev { self.v[n - 1 - row] } else { self.v[row] })
+        let n = self.len();
+        (row < n).then(|| {
+            let i = if self.rev { n - 1 - row } else { row };
+            match &self.v {
+                Held::Own(v) => v[i],
+                Held::Order(p) => p.get(i),
+            }
+        })
     }
 
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
@@ -330,9 +463,17 @@ impl Ids {
 
 /// Keeps the ids of `src` that pass `keep`, in order, in parallel: count per chunk, then each chunk writes its
 /// own slice of the result (no joining copy).
-fn par_filter(src: &[u32], keep: impl Fn(u32) -> bool + Sync) -> Vec<u32> {
+fn par_filter(src: &Packed, keep: impl Fn(u32) -> bool + Sync) -> Vec<u32> {
     const PART: usize = 1 << 16;
-    let counts: Vec<usize> = src.par_chunks(PART).map(|c| c.iter().filter(|&&e| keep(e)).count()).collect();
+    let parts: Vec<Range<usize>> = (0..src.len()).step_by(PART).map(|a| a..(a + PART).min(src.len())).collect();
+    let counts: Vec<usize> = parts
+        .par_iter()
+        .map(|r| {
+            let mut n = 0;
+            src.each(r.clone(), |e| n += keep(e) as usize);
+            n
+        })
+        .collect();
     let total: usize = counts.iter().sum();
     let mut out: Vec<u32> = Vec::with_capacity(total);
     {
@@ -343,14 +484,14 @@ fn par_filter(src: &[u32], keep: impl Fn(u32) -> bool + Sync) -> Vec<u32> {
             slots.push(head);
             spare = tail;
         }
-        src.par_chunks(PART).zip(slots).for_each(|(chunk, slot)| {
+        parts.into_par_iter().zip(slots).for_each(|(r, slot)| {
             let mut i = 0;
-            for &e in chunk {
+            src.each(r, |e| {
                 if keep(e) {
                     slot[i].write(e);
                     i += 1;
                 }
-            }
+            });
         });
     }
     // SAFETY: every slot was written: each chunk wrote exactly as many ids as it counted.
@@ -375,14 +516,14 @@ pub fn ordered_for_search(idx: &Index, hits: &Bits, key: SortKey, desc: bool) ->
 fn order_hits(idx: &Index, hits: &Bits, key: SortKey, desc: bool, limit: usize) -> Ids {
     let n = idx.len();
     let k = hits.count();
-    let later = || Ids { v: Arc::new(hits.iter().map(|e| e as u32).collect()), rev: desc, unsorted: true };
+    let later = || Ids::own(hits.iter().map(|e| e as u32).collect(), desc, true);
     let v = match idx.sorts.get(key) {
         Some(order) if k > 4096 + n / 256 => {
             let upto = order.upto as usize;
             let clean = upto == n && !order.stale.any();
             if clean && k == order.ids.len() && k == idx.live {
                 // Everything there is (an empty search): the order itself.
-                return Ids { v: order.ids.clone(), rev: desc, unsorted: false };
+                return Ids { v: Held::Order(order.ids.clone()), rev: desc, unsorted: false };
             }
             // New and stale hits: sorted here and merged in.
             let mut extra: Vec<u32> = order.stale.iter().filter(|&e| hits.get(e)).map(|e| e as u32).collect();
@@ -409,7 +550,7 @@ fn order_hits(idx: &Index, hits: &Bits, key: SortKey, desc: bool, limit: usize) 
             ids
         }
     };
-    Ids { v: Arc::new(v), rev: desc, unsorted: false }
+    Ids::own(v, desc, false)
 }
 
 /// Merges the few new or changed hits `b` into the presorted hits `a` (both in `key` order): each of `b` finds its
@@ -452,6 +593,23 @@ mod tests {
 
     fn names(idx: &Index, ids: &[u32]) -> Vec<String> {
         ids.iter().map(|&e| String::from_utf8_lossy(idx.name(e)).into_owned()).collect()
+    }
+
+    #[test]
+    fn packed_ids_in_three_or_four_bytes() {
+        for n in [1usize << 24, (1 << 24) + 1] {
+            let ids: Vec<u32> = (0..1000u32).map(|i| i.wrapping_mul(16_777) % n as u32).chain([n as u32 - 1, 0]).collect();
+            let p = Packed::new(ids.iter().copied(), n);
+            let (bytes, wide) = p.as_bytes();
+            assert_eq!(wide, n > 1 << 24);
+            assert_eq!(p.iter().collect::<Vec<_>>(), ids);
+            let mut some = Vec::new();
+            p.each(3..700, |e| some.push(e));
+            assert_eq!(some, ids[3..700]);
+            assert_eq!(Packed::read(&mut &bytes[..], ids.len(), wide).unwrap(), p);
+            assert!(Packed::read(&mut &bytes[..], ids.len() + 1, wide).is_err());
+            assert_eq!(p.max(), Some(n as u32 - 1));
+        }
     }
 
     #[test]
@@ -545,7 +703,7 @@ mod tests {
             let mut slow: Vec<u32> = all.iter().map(|e| e as u32).collect();
             sort_ids(&x, &mut slow, key);
             let folded = fold(&x, key).unwrap();
-            assert_eq!(*folded.ids, slow, "{key:?} folded");
+            assert_eq!(folded.ids.iter().collect::<Vec<_>>(), slow, "{key:?} folded");
             let mut rev = slow.clone();
             rev.reverse();
             assert_eq!(ordered(&x, &all, key, true).to_vec(), rev, "{key:?} descending");

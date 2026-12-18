@@ -13,8 +13,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
-use super::scan::list_dir;
-use crate::index::{ATTR_DIR, eq_fold};
+use super::scan::{is_pool_part, list_dir};
+use crate::index::{ATTR_DIR, eq_fold, wtf8_lossy};
 use crate::win::{from_wide, wide};
 
 pub const DRIVE_REMOVABLE: u32 = 2;
@@ -146,17 +146,7 @@ pub fn volumes() -> Vec<Volume> {
 
 fn describe(guid: &str) -> Volume {
     let w = wide(guid);
-    let mut v = Volume { guid: guid.to_string(), ..Default::default() };
-    let mut paths = vec![0u16; 1024];
-    let mut len = 0u32;
-    // SAFETY: buffer and its length.
-    if unsafe { GetVolumePathNamesForVolumeNameW(w.as_ptr(), paths.as_mut_ptr(), paths.len() as u32, &mut len) } != 0 {
-        v.mounts = paths[..len as usize]
-            .split(|&c| c == 0)
-            .filter(|s| !s.is_empty())
-            .map(String::from_utf16_lossy)
-            .collect();
-    }
+    let mut v = Volume { guid: guid.to_string(), mounts: mounts_of(guid), ..Default::default() };
     // SAFETY: NUL-terminated root path.
     v.drive_type = unsafe { GetDriveTypeW(w.as_ptr()) };
     let (mut label, mut fs) = ([0u16; 261], [0u16; 261]);
@@ -193,14 +183,58 @@ fn describe(guid: &str) -> Volume {
     if !v.pool && v.fs == "NTFS" {
         if let Ok(l) = list_dir(v.guid.as_bytes(), &mut Vec::new()) {
             for it in &l.items {
-                let n = String::from_utf8_lossy(l.name(it)).into_owned();
-                if it.meta.attr & ATTR_DIR != 0 && n.len() > 9 && n[..9].eq_ignore_ascii_case("PoolPart.") {
-                    v.pool_parts.push(n);
+                if it.meta.attr & ATTR_DIR != 0 && is_pool_part(l.name(it)) {
+                    v.pool_parts.push(wtf8_lossy(l.name(it)));
                 }
             }
         }
     }
     v
+}
+
+/// The volumes there are and where each is mounted, from Windows' mount manager alone: cheap, and no disk is
+/// woken, so it can be looked at every few seconds for a drive that came or went.
+pub fn mounted() -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut name = [0u16; MAX_PATH as usize + 1];
+    // SAFETY: as in `volumes`.
+    let find = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
+    if find == INVALID_HANDLE_VALUE {
+        return out;
+    }
+    loop {
+        let guid = from_wide(&name);
+        let mounts = mounts_of(&guid);
+        out.push((guid, mounts));
+        // SAFETY: as in `volumes`.
+        if unsafe { FindNextVolumeW(find, name.as_mut_ptr(), name.len() as u32) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: opened above.
+    unsafe { FindVolumeClose(find) };
+    out.sort();
+    out
+}
+
+fn mounts_of(guid: &str) -> Vec<String> {
+    let w = wide(guid);
+    let mut paths = vec![0u16; 1024];
+    let mut len = 0u32;
+    // SAFETY: buffer and its length.
+    if unsafe { GetVolumePathNamesForVolumeNameW(w.as_ptr(), paths.as_mut_ptr(), paths.len() as u32, &mut len) } == 0 {
+        return Vec::new();
+    }
+    paths[..len as usize].split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
+}
+
+/// Is there a drive at this letter (`E:`) that can be read now (there, not locked, with a disc in it)?
+pub fn readable(letter: &str) -> bool {
+    let root = wide(&format!("{letter}\\"));
+    // SAFETY: a NUL-terminated path; nothing is asked for but success.
+    unsafe {
+        GetVolumeInformationW(root.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) != 0
+    }
 }
 
 /// Top-level names of a folder (for matching pool parts to pools).
@@ -229,13 +263,25 @@ pub fn pools(vols: &[Volume]) -> Vec<Pool> {
             let best = if pools.len() == 1 {
                 Some(0)
             } else {
-                // The pool showing the most of this part's names (ties: the one whose size the members make up).
-                let scores: Vec<usize> = roots
-                    .iter()
-                    .map(|root| names.iter().filter(|n| root.iter().any(|r| eq_fold(r, n))).count())
-                    .collect();
+                // The pool showing the most of this part's names; if several do, the one whose folders of those
+                // names hold the most of what the part's hold (two pools with a `Backups` each).
+                let shared = |root: &[Vec<u8>]| names.iter().filter(|n| root.iter().any(|r| eq_fold(r, n))).cloned().collect::<Vec<_>>();
+                let scores: Vec<usize> = roots.iter().map(|root| shared(root).len()).collect();
                 let top = *scores.iter().max().unwrap_or(&0);
-                if top == 0 { None } else { scores.iter().position(|&s| s == top) }
+                let deeper = |i: usize| -> usize {
+                    let inside = |base: &str| -> std::collections::HashSet<Vec<u8>> {
+                        shared(&roots[i])
+                            .iter()
+                            .flat_map(|n| {
+                                let f = wtf8_lossy(n);
+                                top_names(&format!("{base}\\{f}")).into_iter().map(move |c| format!("{f}\\{}", wtf8_lossy(&c)).to_lowercase().into_bytes())
+                            })
+                            .collect()
+                    };
+                    inside(&member.path()).intersection(&inside(&pools[i].letter)).count()
+                };
+                let tied: Vec<usize> = (0..scores.len()).filter(|&i| top > 0 && scores[i] == top).collect();
+                if tied.len() < 2 { tied.first().copied() } else { tied.into_iter().min_by_key(|&i| std::cmp::Reverse(deeper(i))) }
             };
             if let Some(i) = best {
                 pools[i].members.push(member);

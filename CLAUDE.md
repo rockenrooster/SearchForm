@@ -5,8 +5,10 @@ the window, tray, service and updater are the binary (`src/main.rs`).
 
 ## Map
 
-- `src/index/`: the in-memory index (`mod.rs`: columns, names buffer `\n`-separated WTF-8, append-only entries,
-  folder sizes, `compact`), presorted orders and their per-query merge and `fold` (`sort.rs`), `index.db` (`store.rs`).
+- `src/index/`: the in-memory index (`mod.rs`: narrow columns read through `size()`/`attr()`, dates as seconds since
+  1970 (`secs`/`filetime`), names buffer `\n`-separated WTF-8, append-only entries, folder sizes, `compact`),
+  presorted orders (3-byte ids) and their per-query merge and `fold` (`sort.rs`), `index.db` (`store.rs`: format 3,
+  reads 1 and 2 by converting; keep doing that for every released format).
 - `src/search/`: the syntax (`mod.rs`), values of `size:`/`dm:` (`values.rs`), the SIMD needle (`simd.rs`), and
   evaluation (`eval.rs`: compile, bulk scans, per-candidate filtering for AND).
 - `src/fs/`: volumes and DrivePool pools (`volumes.rs`), folder listing and parallel walk and pool merge (`scan.rs`),
@@ -18,7 +20,8 @@ the window, tray, service and updater are the binary (`src/main.rs`).
   (`shell.rs`), Options (`options.rs`), tray (`tray.rs`), colours and fonts (`theme.rs`, light only).
 - `src/ipc.rs`: Everything's IPC server. `src/service.rs`: the fast indexing service. `src/update/`: SwitchForm's
   signed updater. `installer/SearchForm.iss`, `build.ps1`, `release.ps1`, `.github/workflows/`.
-- `examples/probe.rs` (measure on this PC), `examples/bench.rs` (SearchForm vs Everything through IPC).
+- `examples/probe.rs` (measure on this PC; `probe measure <copy of index.db> ...` compares two builds on one index),
+  `examples/bench.rs` (SearchForm vs Everything through IPC).
 
 ## Rules
 
@@ -29,7 +32,8 @@ the window, tray, service and updater are the binary (`src/main.rs`).
   soft limits back each time, or every search pages the whole index back in (3x slower than Everything, ~3 CPU-s).
 - D: and H: on the owner's PC are DrivePool pools (members have no drive letters). Test pool behaviour on them.
 - Never touch the owner's real settings or index in tests: run test instances with `SEARCHFORM_DATA` set to a scratch
-  folder. The probe writes its index wherever it is told.
+  folder; they have their own mutex and window class, so they run beside the installed SearchForm (turn
+  `everything_ipc` off in their settings: both would answer). The probe writes its index wherever it is told.
 - Never pass an empty Rust slice's pointer to a Win32 text API (DrawTextW reads it even for length 0): see `draw`.
 - `github.com/rockenrooster/SearchForm` is meant to be public: commits use the GitHub noreply address (release.ps1
   checks). Never commit `keys\`, settings, logs, or screenshots of the owner's files.

@@ -187,7 +187,7 @@ pub fn prepare(menu: HMENU, d: &Dynamic, s: &crate::config::Settings, update: Op
         clear(menu);
         item(menu, ADD_BOOKMARK, "&Add to Bookmarks\tCtrl+D");
         clear(d.remove);
-        for (i, (name, _)) in s.bookmarks.iter().enumerate() {
+        for (i, (name, _)) in s.bookmarks.iter().take(100).enumerate() {
             item(d.remove, REMOVE_BOOKMARK + i as u32, &shorten(name));
         }
         let l = wide("&Remove");
@@ -196,7 +196,7 @@ pub fn prepare(menu: HMENU, d: &Dynamic, s: &crate::config::Settings, update: Op
         if !s.bookmarks.is_empty() {
             sep(menu);
         }
-        for (i, (name, _)) in s.bookmarks.iter().enumerate() {
+        for (i, (name, _)) in s.bookmarks.iter().take(100).enumerate() {
             item(menu, BOOKMARK + i as u32, &shorten(name));
         }
     }

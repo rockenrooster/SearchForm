@@ -179,16 +179,18 @@ fn geometry(boot: &[u8]) -> io::Result<Geometry> {
     Ok(Geometry { cluster, record: record as usize, sector: sector as usize, mft_lcn: u64_at(boot, 0x30) })
 }
 
-/// Applies the update sequence fix-ups in place; false if the record is torn.
-fn fixup(rec: &mut [u8], sector: usize) -> bool {
+/// Applies the update sequence fix-ups in place; false if the record is torn. They end every 512 bytes, whatever the
+/// disk's sector size (on a 4K-native disk each record has eight in one sector).
+fn fixup(rec: &mut [u8]) -> bool {
+    const STRIDE: usize = 512;
     let usa_off = u16_at(rec, 4) as usize;
     let usa_count = u16_at(rec, 6) as usize;
-    if usa_count < 2 || usa_off + usa_count * 2 > rec.len() || (usa_count - 1) * sector > rec.len() {
+    if usa_count < 2 || usa_off + usa_count * 2 > rec.len() || (usa_count - 1) * STRIDE > rec.len() {
         return false;
     }
     let usn = u16_at(rec, usa_off);
     for i in 1..usa_count {
-        let end = i * sector - 2;
+        let end = i * STRIDE - 2;
         if u16_at(rec, end) != usn {
             return false;
         }
@@ -355,7 +357,7 @@ fn mft_extents(dev: &dyn Device, g: &Geometry) -> io::Result<(Vec<(u64, u64)>, u
     let mut rec0 = vec![0u8; g.record.max(g.sector)];
     dev.read_at(g.mft_lcn * g.cluster, &mut rec0)?;
     let rec0 = &mut rec0[..g.record];
-    if !fixup(rec0, g.sector) {
+    if !fixup(rec0) {
         return Err(bad("$MFT record is damaged"));
     }
     let p0 = parse_record(rec0, true);
@@ -368,7 +370,7 @@ fn mft_extents(dev: &dyn Device, g: &Geometry) -> io::Result<(Vec<(u64, u64)>, u
         let mut buf = vec![0u8; g.record.max(g.sector)];
         dev.read_at(vol, &mut buf)?;
         let rec = &mut buf[..g.record];
-        if fixup(rec, g.sector) {
+        if fixup(rec) {
             all_runs.extend(parse_record(rec, true).data_runs);
         }
     }
@@ -441,7 +443,7 @@ pub fn read(dev: &dyn Device, progress: &dyn Fn(u64)) -> io::Result<Scan> {
             }
             let parsed: Vec<Parsed> = buf.as_mut()[..count * g.record]
                 .par_chunks_mut(g.record)
-                .map(|rec| if fixup(rec, g.sector) { parse_record(rec, false) } else { Parsed::default() })
+                .map(|rec| if fixup(rec) { parse_record(rec, false) } else { Parsed::default() })
                 .collect();
             for (i, p) in parsed.into_iter().enumerate() {
                 let r = first + i;
@@ -623,12 +625,24 @@ mod tests {
         rec[0x34..0x36].copy_from_slice(&0xBBBBu16.to_le_bytes());
         rec[510..512].copy_from_slice(&7u16.to_le_bytes());
         rec[1022..1024].copy_from_slice(&7u16.to_le_bytes());
-        assert!(fixup(&mut rec, 512));
+        assert!(fixup(&mut rec));
         assert_eq!(u16_at(&rec, 510), 0xAAAA);
         assert_eq!(u16_at(&rec, 1022), 0xBBBB);
         rec[510] = 0;
         rec[0x30] = 9;
-        assert!(!fixup(&mut rec, 512));
+        assert!(!fixup(&mut rec));
+        // A 4 KB record of a 4K-native disk: nine entries (the number and eight fix-ups), one every 512 bytes.
+        let mut rec = vec![0u8; 4096];
+        rec[4] = 0x30;
+        rec[6] = 9;
+        for i in 0..9 {
+            rec[0x30 + 2 * i] = if i == 0 { 5 } else { 0xC0 + i as u8 };
+        }
+        for i in 1..9 {
+            rec[i * 512 - 2] = 5;
+        }
+        assert!(fixup(&mut rec));
+        assert_eq!((rec[510], rec[4094]), (0xC1, 0xC8));
     }
 
     /// Set SEARCHFORM_NTFS_IMAGE to an NTFS image and SEARCHFORM_NTFS_EXPECT to `find -printf '%y %s %P\n'` of its
@@ -650,7 +664,7 @@ mod tests {
                 let p = idx.path(e);
                 let rel = p.strip_prefix("X:\\").unwrap().replace('\\', "/");
                 let kind = if idx.is_dir(e) { 'd' } else { 'f' };
-                let size = if idx.is_dir(e) { 0 } else { idx.size[e as usize] };
+                let size = if idx.is_dir(e) { 0 } else { idx.size(e) };
                 format!("{kind} {size} {rel}")
             })
             .collect();
@@ -817,13 +831,25 @@ pub fn read_via_service(volume: &str) -> io::Result<Scan> {
 /// `read_via_service` through the pipe `pipe` (tests run a server of their own).
 pub fn read_via_pipe(pipe: &str, volume: &str) -> io::Result<Scan> {
     use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_WRITE_DATA, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
     let p: Vec<u16> = pipe.encode_utf16().chain([0]).collect();
     let mut tries = 0;
     let h = loop {
+        // What interactive users may do with the service's pipe (not GENERIC_WRITE, which also asks to add instances
+        // of it), and whoever answers may know who is asking but not act as them.
         // SAFETY: NUL-terminated pipe name; the handle goes to a File that closes it.
-        let h = unsafe { CreateFileW(p.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+        let h = unsafe {
+            CreateFileW(
+                p.as_ptr(),
+                GENERIC_READ | FILE_WRITE_DATA,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                std::ptr::null_mut(),
+            )
+        };
         if h != INVALID_HANDLE_VALUE {
             break h;
         }

@@ -10,7 +10,7 @@ pub mod crypto;
 pub mod http;
 mod glue;
 
-pub use glue::{TIMER_UPDATE, check_now, check_now_manual, install_from_ui, on_result, on_timer, schedule};
+pub use glue::{TIMER_UPDATE, check_now_manual, install_from_ui, on_result, on_timer, run_installer, schedule};
 
 use std::fmt;
 use std::fs;
@@ -524,7 +524,10 @@ impl UpdateService {
         self.update_state(|state| {
             state.checking = false;
             state.last_check = Some(Instant::now());
-            state.last_result = Some(Arc::clone(&result));
+            // A failed check (offline) says nothing about an update found before: that stays to be installed.
+            if !(result.failed && state.last_result.as_ref().is_some_and(|r| r.can_download)) {
+                state.last_result = Some(Arc::clone(&result));
+            }
         });
         Some(result)
     }

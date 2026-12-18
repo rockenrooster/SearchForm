@@ -11,7 +11,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -100,9 +100,14 @@ fn reg_string(path: &str, name: &str) -> Option<String> {
     (r == 0).then(|| win::from_wide(&buf))
 }
 
-/// Start with Windows: the per-user Run entry (which the installer also sets).
+/// Start with Windows: the per-user Run entry (which the installer also sets), unless Task Manager has it disabled.
 pub fn starts_with_windows() -> bool {
-    reg_string(RUN_KEY, "SearchForm").is_some()
+    let (key, name) = (wide(APPROVED_KEY), wide("SearchForm"));
+    let mut approved = [0u8; 12];
+    let mut size = approved.len() as u32;
+    // SAFETY: NUL-terminated names and a buffer of the stated size.
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_BINARY, std::ptr::null_mut(), approved.as_mut_ptr().cast(), &mut size) };
+    reg_string(RUN_KEY, "SearchForm").is_some() && !(r == 0 && approved[0] & 1 != 0)
 }
 
 pub fn set_start_with_windows(on: bool) {
@@ -206,9 +211,12 @@ pub fn open(owner: HWND) {
     let metrics = Metrics::create(dpi);
     let theme = Theme::light();
     let (w, h) = (metrics.px(600), metrics.px(720));
-    let mut r = RECT::default();
-    unsafe { GetWindowRect(owner, &mut r) };
-    let (x, y) = (r.left + ((r.right - r.left) - w) / 2, (r.top + 30).max(0));
+    // Over the main window where it is when restored (a minimized window's rectangle is off every screen).
+    let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+    wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+    unsafe { GetWindowPlacement(owner, &mut wp) };
+    let r = wp.rcNormalPosition;
+    let (x, y) = (r.left + ((r.right - r.left) - w) / 2, r.top + 30);
     let title = wide("SearchForm Options");
     // SAFETY: an owned popup window.
     let hwnd = unsafe {
@@ -257,7 +265,31 @@ pub fn open(owner: HWND) {
         folders_label: RECT::default(),
         exclude_label: RECT::default(),
     };
-    build(&mut st, &settings, &drives);
+    // Within its monitor's work area: placed inside it, and if it is too tall (many drives, a small screen) with
+    // shorter edit boxes.
+    let mut mi: windows_sys::Win32::Graphics::Gdi::MONITORINFO = unsafe { std::mem::zeroed() };
+    mi.cbSize = std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::MONITORINFO>() as u32;
+    unsafe {
+        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MonitorFromRect};
+        GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut mi);
+    }
+    let work = mi.rcWork;
+    let m = st.metrics;
+    let lines = |n: i32| m.line * n + m.px(8);
+    let (tallest, mut edit_h) = (work.bottom - work.top, lines(4));
+    let height = build(&mut st, &settings, &drives, edit_h);
+    if height > tallest {
+        edit_h = (edit_h - (height - tallest + 1) / 2).max(lines(1));
+        build(&mut st, &settings, &drives, edit_h);
+    }
+    let mut now = RECT::default();
+    unsafe {
+        GetWindowRect(hwnd, &mut now);
+        let (ww, wh) = (now.right - now.left, now.bottom - now.top);
+        let x = now.left.min(work.right - ww).max(work.left);
+        let y = now.top.min(work.bottom - wh).max(work.top);
+        SetWindowPos(hwnd, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    }
     STATE.with(|s| *s.borrow_mut() = Some(st));
     unsafe {
         ShowWindow(hwnd, SW_SHOW);
@@ -265,7 +297,13 @@ pub fn open(owner: HWND) {
     }
 }
 
-fn build(st: &mut State, s: &crate::config::Settings, drives: &[(String, String, bool)]) {
+/// The open Options window, if there is one (boxes shown meanwhile belong on top of it).
+pub fn window() -> Option<HWND> {
+    with(|s| s.hwnd)
+}
+
+/// Lays the window out with edit boxes `eh` high and fits its height to the content; returns that height.
+fn build(st: &mut State, s: &crate::config::Settings, drives: &[(String, String, bool)], eh: i32) -> i32 {
     let m = st.metrics;
     let pad = m.px(16);
     let row = m.line + m.px(10);
@@ -293,7 +331,9 @@ fn build(st: &mut State, s: &crate::config::Settings, drives: &[(String, String,
     }
     push(&mut items, Some(Id::Removable), Kind::Check(s.index.removable), "Index removable drives too".into(), row, &mut y);
     y += m.px(4);
-    let (note, button) = if crate::service::running() {
+    let (note, button) = if crate::service::outdated() {
+        ("Fast indexing service: from an earlier version of SearchForm; please update it", "Update the service")
+    } else if crate::service::running() {
         ("Fast indexing service: running (NTFS drives are read through their MFT)", "Remove the service")
     } else if crate::service::installed() {
         ("Fast indexing service: installed but not running", "Remove the service")
@@ -307,7 +347,6 @@ fn build(st: &mut State, s: &crate::config::Settings, drives: &[(String, String,
     y += m.px(8);
     st.folders_label = RECT { left: pad, top: y, right: pad + width, bottom: y + row };
     y += row;
-    let eh = m.line * 4 + m.px(8);
     unsafe { MoveWindow(st.folders, pad, y, width, eh, 1) };
     y += eh + m.px(8);
     st.exclude_label = RECT { left: pad, top: y, right: pad + width, bottom: y + row };
@@ -329,6 +368,7 @@ fn build(st: &mut State, s: &crate::config::Settings, drives: &[(String, String,
         GetWindowRect(st.hwnd, &mut wr);
         let extra = (wr.bottom - wr.top) - c.bottom;
         SetWindowPos(st.hwnd, std::ptr::null_mut(), 0, 0, wr.right - wr.left, y + extra, SWP_NOMOVE | SWP_NOZORDER);
+        y + extra
     }
 }
 
@@ -434,22 +474,29 @@ fn checked(st: &State, id: Id) -> bool {
 fn close(apply: bool) {
     let Some(st) = STATE.with(|s| s.borrow_mut().take()) else { return };
     if apply {
-        let skip: Vec<String> = st.drives.iter().enumerate().filter(|(i, _)| !checked(&st, Id::Drive(*i))).map(|(_, d)| d.clone()).collect();
+        let mut skip: Vec<String> = st.drives.iter().enumerate().filter(|(i, _)| !checked(&st, Id::Drive(*i))).map(|(_, d)| d.clone()).collect();
+        // Drives left out that aren't there now (unplugged) aren't listed: they stay left out.
+        let before = with_app(|a| a.settings.index.skip.clone()).unwrap_or_default();
+        skip.extend(before.into_iter().filter(|b| !st.drives.iter().any(|d| d.eq_ignore_ascii_case(b.trim_end_matches('\\')))));
         let index = searchform::engine::Options {
             skip,
             folders: lines(st.folders),
             exclude: lines(st.exclude),
             removable: checked(&st, Id::Removable),
         };
-        set_start_with_windows(checked(&st, Id::StartWithWindows));
+        // Only when changed: an entry disabled in Task Manager stays disabled.
+        if checked(&st, Id::StartWithWindows) != starts_with_windows() {
+            set_start_with_windows(checked(&st, Id::StartWithWindows));
+        }
         let (background, updates, ipc, hotkey) = (checked(&st, Id::Background), checked(&st, Id::Updates), checked(&st, Id::Ipc), st.hotkey);
+        let mut taken = false;
         with_app(|a| {
             a.settings.run_in_background = background;
             a.settings.check_updates = updates;
             a.settings.everything_ipc = ipc;
             if a.settings.hotkey != hotkey {
                 a.settings.hotkey = hotkey;
-                a.register_hotkey();
+                taken = !a.register_hotkey();
             }
             if a.settings.index != index {
                 a.settings.index = index.clone();
@@ -457,6 +504,9 @@ fn close(apply: bool) {
             }
             a.settings.save();
         });
+        if taken {
+            super::message_box(st.hwnd, &format!("{} is used by another program: it won't open SearchForm.", hotkey_text(hotkey)), MB_OK | MB_ICONWARNING);
+        }
     }
     unsafe {
         EnableWindow(st.owner, 1);
@@ -495,8 +545,8 @@ fn click(id: Id) {
         }
         Id::Service => {
             let Some(owner) = with(|s| s.owner) else { return };
-            close(false);
-            let install = !crate::service::installed();
+            close(true);
+            let install = !crate::service::installed() || crate::service::outdated();
             let h = owner as usize;
             std::thread::spawn(move || {
                 let code = crate::service::run_elevated(if install { "--install-service" } else { "--uninstall-service" });
@@ -507,7 +557,7 @@ fn click(id: Id) {
         }
         Id::CheckNow => {
             if let Some(o) = with(|s| s.owner) {
-                crate::update::check_now(o);
+                crate::update::check_now_manual(o);
             }
         }
         other => {

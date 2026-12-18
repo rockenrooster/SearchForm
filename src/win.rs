@@ -29,6 +29,12 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// The index database's folder: `%LOCALAPPDATA%\SearchForm` (machine-specific, not roamed).
+/// Part of the instance's names (its mutex, its window class): nothing for the real one, its data folder for a test
+/// instance, which can so run beside an installed SearchForm.
+pub fn instance() -> String {
+    std::env::var("SEARCHFORM_DATA").map(|d| format!(".{}", d.replace(['\\', '/', ':'], "_"))).unwrap_or_default()
+}
+
 pub fn cache_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("SEARCHFORM_DATA") {
         return PathBuf::from(d);
@@ -40,10 +46,19 @@ pub fn exe_path() -> PathBuf {
     std::env::current_exe().unwrap_or_default()
 }
 
-/// Appends a line to `searchform.log` (kept under 512 KB). Never fails loudly. Unit tests log nothing (they would
-/// write into the real log).
+/// Is this a test run? A test build of this library, or a test of the program, which uses a normal build of it (its
+/// exe is in cargo's `deps` folder).
+fn testing() -> bool {
+    static TESTING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TESTING.get_or_init(|| {
+        cfg!(test) || std::env::current_exe().is_ok_and(|p| p.parent().and_then(|d| d.file_name()).is_some_and(|d| d == "deps"))
+    })
+}
+
+/// Appends a line to `searchform.log` (kept under 512 KB). Never fails loudly. Tests log nothing (they would write
+/// into the real log).
 pub fn log(msg: &str) {
-    if cfg!(test) {
+    if testing() {
         return;
     }
     let dir = data_dir();

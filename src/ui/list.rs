@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
 
 use super::shell;
 use super::theme::{Metrics, Style, Theme, style_control};
-use searchform::index::Index;
+use searchform::index::{Index, filetime};
 use searchform::index::sort::{self, SortKey};
 use searchform::search::Text;
 use searchform::win::{format_filetime, format_size};
@@ -355,12 +355,12 @@ fn draw_row(p: &Paint, hdc: HDC, row: usize) {
             }
             Col::Size => {
                 let root = dir && idx.parent[i] == searchform::index::NONE;
-                plain(if root { String::new() } else { format_size(idx.size[i]) }, DT_RIGHT);
+                plain(if root { String::new() } else { format_size(idx.size(id)) }, DT_RIGHT);
             }
             Col::Ext => plain(if dir { String::new() } else { String::from_utf8_lossy(sort::ext_of(name)).to_lowercase() }, DT_LEFT),
-            Col::Mtime => plain(format_filetime(idx.mtime[i]), DT_LEFT),
-            Col::Ctime => plain(format_filetime(idx.ctime[i]), DT_LEFT),
-            Col::Attr => plain(attr_letters(idx.attr[i]), DT_LEFT),
+            Col::Mtime => plain(format_filetime(filetime(idx.mtime[i])), DT_LEFT),
+            Col::Ctime => plain(format_filetime(filetime(idx.ctime[i])), DT_LEFT),
+            Col::Attr => plain(attr_letters(idx.attr(id)), DT_LEFT),
         }
     }
 }

@@ -5,8 +5,7 @@
 //! Programs it starts inherit the priority, so anything the user sees (an opened file, Explorer) is started
 //! through [`normal_for`].
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use windows_sys::Win32::System::Memory::{
     GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE, SetProcessWorkingSetSizeEx,
@@ -16,8 +15,8 @@ use windows_sys::Win32::System::Threading::{
     SetPriorityClass,
 };
 
-static LOWERED: AtomicBool = AtomicBool::new(false);
-static SWITCH: Mutex<()> = Mutex::new(());
+/// (in the tray: low priority is wanted; programs being started at normal priority; low now)
+static STATE: Mutex<(bool, u32, bool)> = Mutex::new((false, 0, false));
 
 fn set(low: bool) {
     // SAFETY: the pseudo-handle of this process and out-parameters; a failed call leaves things as they were.
@@ -41,32 +40,40 @@ fn set(low: bool) {
     }
 }
 
+/// Changes what is wanted, then the priority if that changes it.
+fn change(f: impl FnOnce(&mut (bool, u32, bool))) {
+    let mut s: MutexGuard<_> = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    f(&mut s);
+    let low = s.0 && s.1 == 0;
+    if low != s.2 {
+        set(low);
+        s.2 = low;
+    }
+}
+
 /// Lowest priority (in the tray).
 pub fn lower() {
-    let _g = SWITCH.lock().unwrap_or_else(|p| p.into_inner());
-    if !LOWERED.swap(true, Ordering::Relaxed) {
-        set(true);
-    }
+    change(|s| s.0 = true);
 }
 
 /// Normal priority (the window is on screen).
 pub fn raise() {
-    let _g = SWITCH.lock().unwrap_or_else(|p| p.into_inner());
-    if LOWERED.swap(false, Ordering::Relaxed) {
-        set(false);
-    }
+    change(|s| s.0 = false);
 }
 
-/// Runs `start` (which starts a program the user sees) at normal priority, so that program doesn't inherit ours.
+/// Runs `start` (which starts a program the user sees) at normal priority, so that program doesn't inherit ours. No
+/// lock is held meanwhile: it can show a dialog (Explorer asking before it deletes), and what the user does then,
+/// such as bringing the window up with the hotkey, changes the priority too.
 pub fn normal_for<T>(start: impl FnOnce() -> T) -> T {
-    let _g = SWITCH.lock().unwrap_or_else(|p| p.into_inner());
-    if !LOWERED.load(Ordering::Relaxed) {
-        return start();
+    struct Started;
+    impl Drop for Started {
+        fn drop(&mut self) {
+            change(|s| s.1 -= 1);
+        }
     }
-    set(false);
-    let r = start();
-    set(true);
-    r
+    change(|s| s.1 += 1);
+    let _started = Started;
+    start()
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ use regex::bytes::{Regex, RegexBuilder};
 use super::simd::Needle;
 use super::{DateField, Dupe, Leaf, Node, Text, TextKind};
 use crate::index::sort::{self, SortKey};
-use crate::index::{ATTR_DIR, Bits, Index, NONE};
+use crate::index::{Bits, Index, NONE, filetime};
 
 /// Entries per parallel chunk (a multiple of 64).
 const CHUNK: usize = 1 << 15;
@@ -32,7 +32,8 @@ pub fn run(idx: &Index, node: &Node) -> Result<Bits, String> {
 enum NameMatch {
     /// SIMD scan for these bytes; `lead` = leading `\n`s (the match's entry starts that far in).
     Needle(Needle, usize),
-    Regex(Regex),
+    /// A regex; true: only right against one name at a time (`\A` and `\z`, or multi-line mode switched off).
+    Regex(Regex, bool),
 }
 
 enum Test {
@@ -116,17 +117,27 @@ fn needs_unicode_fold(s: &str) -> bool {
     s.chars().any(|c| !c.is_ascii() && (c.to_lowercase().ne(std::iter::once(c)) || c.to_uppercase().ne(std::iter::once(c))))
 }
 
-/// Wildcards to a regex body: `*` any run, `?` one character (never a `\n`, so never crossing names).
+/// Wildcards to a regex body: `*` any run, `?` one character (never a `\n`, so never crossing names). In bytes, so
+/// that a name with an unpaired surrogate (valid on NTFS, not UTF-8) matches too.
 fn wildcard_body(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
         match c {
-            '*' => out.push_str("[^\\n]*"),
-            '?' => out.push_str("[^\\n]"),
+            '*' => out.push_str(r"(?-u:[^\n])*"),
+            '?' => out.push_str(r"(?-u:[\x00-\x09\x0B-\x7F]|[\xC2-\xF4][\x80-\xBF]{1,3})"),
             c => out.push_str(&regex::escape(c.encode_utf8(&mut [0; 4]))),
         }
     }
     out
+}
+
+/// What a regex for a literal text needs around it: the anchors of `wfn:`, `startwith:` and `endwith:`, and with
+/// whole words a boundary wherever the text itself begins or ends in a word ("(2019)" is a word of its own).
+fn edges(t: &Text) -> (&'static str, &'static str) {
+    let word = |c: Option<char>| t.mods.whole_word && c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let start = if t.mods.whole_name || t.kind == TextKind::StartsWith { "^" } else if word(t.text.chars().next()) { r"\b" } else { "" };
+    let end = if t.mods.whole_name || t.kind == TextKind::EndsWith { "$" } else if word(t.text.chars().last()) { r"\b" } else { "" };
+    (start, end)
 }
 
 /// A name needle with `\n` anchors: (bytes, leading anchors).
@@ -138,7 +149,8 @@ fn anchored(text: &str, start: bool, end: bool, case: bool) -> NameMatch {
 fn name_matcher(t: &Text) -> Result<(NameMatch, u32), String> {
     let m = t.mods;
     if m.regex {
-        return Ok((NameMatch::Regex(regex(&t.text, m.case, true)?), 5));
+        let single = ["\\A", "\\z", "(?-m"].iter().any(|x| t.text.contains(x));
+        return Ok((NameMatch::Regex(regex(&t.text, m.case, true)?, single), 5));
     }
     let unicode = !m.case && needs_unicode_fold(&t.text);
     if t.has_wildcards() {
@@ -155,22 +167,14 @@ fn name_matcher(t: &Text) -> Result<(NameMatch, u32), String> {
             TextKind::EndsWith => format!("{body}$"),
             TextKind::Contains => format!("^{body}$"), // wildcards match the whole name
         };
-        return Ok((NameMatch::Regex(regex(&pat, m.case, true)?), 5));
+        return Ok((NameMatch::Regex(regex(&pat, m.case, true)?, false), 5));
     }
-    if m.whole_word {
-        let body = regex::escape(&t.text);
-        return Ok((NameMatch::Regex(regex(&format!(r"\b{body}\b"), m.case, true)?), 5));
+    if m.whole_word || unicode {
+        let (start, end) = edges(t);
+        let pat = format!("{start}{}{end}", regex::escape(&t.text));
+        return Ok((NameMatch::Regex(regex(&pat, m.case, true)?, false), 5));
     }
-    let (start, end) = match (m.whole_name, &t.kind) {
-        (true, _) => (true, true),
-        (false, TextKind::StartsWith) => (true, false),
-        (false, TextKind::EndsWith) => (false, true),
-        (false, TextKind::Contains) => (false, false),
-    };
-    if unicode {
-        let pat = format!("{}{}{}", if start { "^" } else { "" }, regex::escape(&t.text), if end { "$" } else { "" });
-        return Ok((NameMatch::Regex(regex(&pat, false, true)?), 5));
-    }
+    let (start, end) = (m.whole_name || t.kind == TextKind::StartsWith, m.whole_name || t.kind == TextKind::EndsWith);
     Ok((anchored(&t.text, start, end, m.case), 2))
 }
 
@@ -180,7 +184,7 @@ fn compile_text(t: &Text) -> Result<(Test, u32), String> {
         return Ok((Test::Name(m), cost));
     }
     let m = t.mods;
-    let text = t.text.replace('/', "\\");
+    let text = if m.regex { t.text.clone() } else { t.text.replace('/', "\\") };
     if m.regex || t.has_wildcards() || m.whole_word || (!m.case && needs_unicode_fold(&text)) {
         let pat = if m.regex {
             text.clone()
@@ -191,10 +195,9 @@ fn compile_text(t: &Text) -> Result<(Test, u32), String> {
                 TextKind::EndsWith => format!("{body}$"),
                 TextKind::Contains => format!("^{body}$"),
             }
-        } else if m.whole_word {
-            format!(r"\b{}\b", regex::escape(&text))
         } else {
-            regex::escape(&text)
+            let (start, end) = edges(&Text { text: text.clone(), ..t.clone() });
+            format!("{start}{}{end}", regex::escape(&text))
         };
         return Ok((Test::PathRegex(regex(&pat, m.case, false)?), 7));
     }
@@ -210,7 +213,7 @@ fn name_hay(idx: &Index, e: usize) -> &[u8] {
 }
 
 fn ext_matches(exts: &[Vec<u8>], idx: &Index, e: usize) -> bool {
-    if idx.attr[e] & ATTR_DIR != 0 {
+    if idx.is_dir(e as u32) {
         return false;
     }
     let name = idx.name(e as u32);
@@ -223,11 +226,23 @@ fn ext_matches(exts: &[Vec<u8>], idx: &Index, e: usize) -> bool {
     }
 }
 
+#[inline]
+fn date_in(secs: u32, lo: u64, hi: u64) -> bool {
+    let t = filetime(secs);
+    t >= lo && t < hi
+}
+
+#[inline]
+fn attr_has(idx: &Index, e: usize, must: u32, not: u32) -> bool {
+    let a = idx.attr(e as u32);
+    a & must == must && a & not == 0
+}
+
 /// One entry against one test.
 fn test(idx: &Index, t: &Test, e: usize, buf: &mut Vec<u8>) -> bool {
     match t {
         Test::Name(NameMatch::Needle(n, _)) => n.find(name_hay(idx, e), 0).is_some(),
-        Test::Name(NameMatch::Regex(re)) => re.is_match(idx.name(e as u32)),
+        Test::Name(NameMatch::Regex(re, _)) => re.is_match(idx.name(e as u32)),
         Test::PathLiteral { text, needle, case, whole, starts, ends } => {
             buf.clear();
             idx.path_into(e as u32, buf);
@@ -247,21 +262,21 @@ fn test(idx: &Index, t: &Test, e: usize, buf: &mut Vec<u8>) -> bool {
         }
         Test::Ext(exts) => ext_matches(exts, idx, e),
         // Folders by their total size, as Everything does with folder sizes indexed.
-        &Test::Size(lo, hi) => (lo..=hi).contains(&idx.size[e]),
+        &Test::Size(lo, hi) => (lo..=hi).contains(&idx.size(e as u32)),
         &Test::Date(f, lo, hi) => {
             let t = match f {
                 DateField::Modified => idx.mtime[e],
                 DateField::Created => idx.ctime[e],
             };
-            t >= lo && t < hi
+            date_in(t, lo, hi)
         }
-        &Test::Attr(must, not) => idx.attr[e] & must == must && idx.attr[e] & not == 0,
-        Test::Folder => idx.attr[e] & ATTR_DIR != 0,
-        Test::File => idx.attr[e] & ATTR_DIR == 0,
+        &Test::Attr(must, not) => attr_has(idx, e, must, not),
+        Test::Folder => idx.is_dir(e as u32),
+        Test::File => !idx.is_dir(e as u32),
         &Test::Parent(p) => p.is_some_and(|p| idx.parent[e] == p),
         &Test::Len(lo, hi) => (lo..=hi).contains(&(idx.name(e as u32).iter().filter(|&&b| b & 0xC0 != 0x80).count() as u64)),
         &Test::Depth(lo, hi) => (lo..=hi).contains(&(idx.depth(e as u32) as u64)),
-        Test::Empty => idx.attr[e] & ATTR_DIR != 0 && idx.first_child[e] == NONE,
+        Test::Empty => idx.is_dir(e as u32) && idx.first_child[e] == NONE,
         Test::Root => idx.parent[e] == NONE,
         Test::Dupe(d, all) => all.get_or_init(|| dupes_within(idx, &idx.alive, *d)).get(e),
     }
@@ -273,14 +288,14 @@ pub fn dupes_within(idx: &Index, hits: &Bits, d: Dupe) -> Bits {
     let mut out = Bits::new(idx.len());
     let (key, same): (SortKey, &dyn Fn(u32, u32) -> bool) = match d {
         Dupe::Name => (SortKey::Name, &|a, b| crate::index::eq_fold(idx.name(a), idx.name(b))),
-        Dupe::Size => (SortKey::Size, &|a, b| idx.size[a as usize] == idx.size[b as usize]),
+        Dupe::Size => (SortKey::Size, &|a, b| idx.size(a) == idx.size(b)),
     };
     let mut hits = hits.clone();
     hits.and(&idx.alive);
     if d == Dupe::Size {
         // Files only, and not the empty ones (every empty file has the same size).
         for e in hits.iter().collect::<Vec<_>>() {
-            if idx.attr[e] & ATTR_DIR != 0 || idx.size[e] == 0 {
+            if idx.is_dir(e as u32) || idx.size(e as u32) == 0 {
                 hits.clear(e);
             }
         }
@@ -310,6 +325,19 @@ fn one(idx: &Index, c: &Compiled, e: usize, buf: &mut Vec<u8>) -> bool {
         Compiled::Not(x) => !one(idx, x, e, buf),
         Compiled::And(v) => v.iter().all(|x| one(idx, x, e, buf)),
         Compiled::Or(v) => v.iter().any(|x| one(idx, x, e, buf)),
+    }
+}
+
+/// Works out the duplicates a term needs before entries are checked in parallel: worked out within that, the check
+/// of one entry could end up waiting for itself (a worker that waits takes up other entries).
+fn prepare(idx: &Index, c: &Compiled) {
+    match c {
+        Compiled::Leaf(Test::Dupe(d, all), _) => {
+            all.get_or_init(|| dupes_within(idx, &idx.alive, *d));
+        }
+        Compiled::Not(x) => prepare(idx, x),
+        Compiled::And(v) | Compiled::Or(v) => v.iter().for_each(|x| prepare(idx, x)),
+        _ => {}
     }
 }
 
@@ -366,6 +394,7 @@ fn bulk(idx: &Index, c: &Compiled) -> Bits {
                             break;
                         }
                         if left < n / 32 {
+                            prepare(idx, it);
                             filter(idx, a, it);
                         } else {
                             a.and(&bulk(idx, it));
@@ -386,7 +415,8 @@ fn bulk_test(idx: &Index, t: &Test) -> Bits {
     let n = idx.len();
     match t {
         Test::Name(NameMatch::Needle(needle, lead)) => scan_needle(idx, needle, *lead),
-        Test::Name(NameMatch::Regex(re)) => scan_regex(idx, re),
+        Test::Name(NameMatch::Regex(re, false)) => scan_regex(idx, re),
+        Test::Name(NameMatch::Regex(re, true)) => par_bits(n, |e| re.is_match(idx.name(e as u32))),
         Test::PathLiteral { text, case, whole, starts, ends, .. } => path_literal(idx, text, *case, *whole || (*starts && *ends), *starts, *ends),
         Test::Parent(p) => {
             let mut b = Bits::new(n);
@@ -405,6 +435,14 @@ fn bulk_test(idx: &Index, t: &Test) -> Bits {
             b
         }
         &Test::Dupe(d, _) => dupes_within(idx, &Bits::ones(n), d),
+        // Column scans: the test is picked once, not for each entry.
+        &Test::Size(lo, hi) => par_bits(n, |e| (lo..=hi).contains(&idx.size(e as u32))),
+        &Test::Date(DateField::Modified, lo, hi) => par_bits(n, |e| date_in(idx.mtime[e], lo, hi)),
+        &Test::Date(DateField::Created, lo, hi) => par_bits(n, |e| date_in(idx.ctime[e], lo, hi)),
+        &Test::Attr(must, not) => par_bits(n, |e| attr_has(idx, e, must, not)),
+        Test::Folder => par_bits(n, |e| idx.is_dir(e as u32)),
+        Test::File => par_bits(n, |e| !idx.is_dir(e as u32)),
+        Test::Ext(exts) => par_bits(n, |e| ext_matches(exts, idx, e)),
         other => par_bits(n, |e| test(idx, other, e, &mut Vec::new())),
     }
 }
@@ -484,6 +522,9 @@ pub fn scan_regex(idx: &Index, re: &Regex) -> Bits {
         while pos < hay.len() {
             let Some(m) = re.find_at(hay, pos) else { break };
             let (s, end) = (m.start(), m.end());
+            if s >= hay.len() {
+                break; // an empty match after the last name's '\n' is no name of this chunk
+            }
             let first = advance(idx, e, e1, start + s.max(1));
             if hay[s..end].contains(&b'\n') {
                 // The match crossed names (a regex with \s, \n...): check each name it spans on its own.
@@ -516,6 +557,29 @@ pub fn path_literal(idx: &Index, text: &str, case: bool, whole: bool, starts: bo
         segs.pop();
     }
     let k = segs.len() - 1;
+    // Roots that are folders (`E:\Photos`, `\\nas\media`) are one entry with several parts of the path in its name,
+    // which the text's parts can't match one at a time: they match by path, whole (the text is in it) or at its
+    // end (the text goes on in the entries below).
+    let fold = |s: &str| if case { s.to_string() } else { s.to_ascii_lowercase() };
+    let folders: Vec<(usize, String)> =
+        idx.roots.iter().filter(|r| r.path.contains('\\') && idx.is_alive(r.entry)).map(|r| (r.entry as usize, fold(&r.path))).collect();
+    let t = fold(text);
+    let holds: Vec<usize> = folders
+        .iter()
+        .filter(|(_, p)| match (starts, ends) {
+            (true, true) => *p == t,
+            (true, false) => p.starts_with(&t),
+            (false, true) => p.ends_with(&t),
+            (false, false) => p.contains(&t),
+        })
+        .map(|(e, _)| *e)
+        .collect();
+    // (A root whose path ends with the parts up to i, for which the parts after i go on below it.)
+    let ends_at = |i: usize, p: &str| {
+        let part = fold(&segs[..=i].join("\\"));
+        (i < k || inside) && if starts { *p == part } else { p.ends_with(&part) }
+    };
+    let last_root = (0..=k).rev().find(|&i| folders.iter().any(|(_, p)| ends_at(i, p)));
     // Hits of segment i, each needing segment i-1 on its parent.
     let mut hits = Bits::new(0);
     for (i, seg) in segs.iter().enumerate() {
@@ -551,15 +615,29 @@ pub fn path_literal(idx: &Index, text: &str, case: bool, whole: bool, starts: bo
             }
             out
         };
-        if !hits.any() {
-            return hits;
+        for (e, p) in &folders {
+            if ends_at(i, p) {
+                hits.set(*e);
+            }
         }
+        if !hits.any() && last_root.is_none_or(|r| r <= i) {
+            break;
+        }
+    }
+    if !inside {
+        holds.iter().for_each(|&e| hits.set(e));
     }
     if ends {
         return hits; // the path ends at the hit itself: nothing below it matches
     }
     // Everything below a hit contains it too.
     let mut found = if inside { Bits::new(n) } else { hits.clone() };
+    if inside {
+        for &e in &holds {
+            found.set(e);
+            hits.set(e);
+        }
+    }
     let mut stack = Vec::new();
     for e in hits.iter() {
         stack.push(e as u32);
@@ -621,6 +699,20 @@ mod tests {
     }
 
     #[test]
+    fn dates() {
+        let (lo, hi) = crate::search::values::parse_date_range("2026-05-01").unwrap();
+        let mut x = crate::index::Index::new();
+        let r = x.add_root("C:", meta_dir());
+        for (name, t) in [("before", lo - 1), ("first", lo), ("last", hi - 1), ("after", hi), ("none", 0)] {
+            x.push(r, name.as_bytes(), crate::index::Meta { mtime: t, ctime: t, ..meta_file(1, 0) });
+        }
+        for q in ["dm:2026-05-01", "dc:2026-05-01"] {
+            assert_eq!(find(&x, &format!("{q} file:")), vec![r"C:\first", r"C:\last"], "{q}");
+        }
+        assert_eq!(find(&x, "dm:<2026-05-01 file:"), vec![r"C:\before", r"C:\none"]);
+    }
+
+    #[test]
     fn duplicates() {
         let mut x = sample();
         let users = x.lookup(r"C:\Users").unwrap();
@@ -650,6 +742,86 @@ mod tests {
         assert_eq!(find(&x, r"c:\users a"), vec![r"C:\Users\a.TXT"]);
         assert_eq!(find(&x, r"c:\windows\ *.ini"), vec![r"C:\Windows\win.ini"]);
         assert_eq!(find(&x, r"startwith:c:\win"), vec![r"C:\Windows", r"C:\Windows\System32", r"C:\Windows\System32\notepad.exe", r"C:\Windows\win.ini"]);
+    }
+
+    #[test]
+    fn whole_words_and_anchors() {
+        let mut x = crate::index::Index::new();
+        let r = x.add_root("C:", meta_dir());
+        for n in ["desktop.ini", "old desktop.ini.txt", "Film (2019).mkv", "x(2019)y.mkv", "catalog.txt", "cat.txt", "J\u{fc}rgen"] {
+            x.push(r, n.as_bytes(), meta_file(1, 1));
+        }
+        assert_eq!(find(&x, "ww:wfn:desktop.ini"), vec![r"C:\desktop.ini"]);
+        assert_eq!(find(&x, "ww:cat"), vec![r"C:\cat.txt"]);
+        assert_eq!(find(&x, "ww:(2019)"), vec![r"C:\Film (2019).mkv", r"C:\x(2019)y.mkv"], "a word's edge only where the text has one");
+        assert_eq!(find(&x, "ww:startwith:cat"), vec![r"C:\cat.txt"]);
+        assert_eq!(find(&x, "wfn:c:\\J\u{dc}RGEN"), vec!["C:\\J\u{fc}rgen"], "the whole path, in any script");
+        assert_eq!(find(&x, r"path:regex:[\\/]desktop[.]ini$"), vec![r"C:\desktop.ini"]);
+    }
+
+    #[test]
+    fn regexes_by_name_across_chunks() {
+        let mut x = crate::index::Index::new();
+        let r = x.add_root("C:", meta_dir());
+        for i in 0..70_000u32 {
+            let dot = if i % 1000 == 0 { "" } else { ".bak" };
+            x.push(r, format!("file{i}{dot}").as_bytes(), meta_file(1, 1));
+        }
+        // Each chunk of entries ends with the '\n' of its last name: nothing after it is a name.
+        assert_eq!(find(&x, "regex:^[^.]*$ file:").len(), 70);
+        assert_eq!(find(&x, r"regex:\.bak\z").len(), 70_000 - 70);
+        assert_eq!(find(&x, r"regex:\Afile7\.bak\z"), vec![r"C:\file7.bak"]);
+        // An unpaired surrogate (a name cut in an emoji) is one character of a name like any other.
+        let mut odd = Vec::new();
+        crate::index::push_wtf8(&mut odd, &[0x61, 0xD83D, 0x62]);
+        x.push(r, &odd, meta_file(1, 1));
+        assert_eq!(find(&x, "a?b").len(), 1);
+        assert_eq!(find(&x, "a*b").len(), 1);
+    }
+
+    #[test]
+    fn duplicates_among_every_term() {
+        let mut x = sample();
+        let music = x.lookup(r"D:\Music").unwrap();
+        let users = x.lookup(r"C:\Users").unwrap();
+        x.push(music, b"Song.MP3", meta_file(1, 1));
+        x.push(users, b"song.mp3", meta_file(1, 1));
+        // The filter button's term is one of the search's terms: the twin in C:\Users isn't music in D:.
+        let node = crate::search::Node::and(vec![parse("audio:", Mods::default()).unwrap(), parse(r"dupe: d:\music\", Mods::default()).unwrap()]);
+        let mut v: Vec<String> = run(&x, &node).unwrap().iter().map(|e| x.path(e as u32)).collect();
+        v.sort();
+        assert_eq!(v, vec![r"D:\Music\Song.MP3", r"D:\Music\song.mp3"]);
+        // "Not a duplicate" checked entry by entry, for a few candidates in a large index: must not wait for itself.
+        let mut y = crate::index::Index::new();
+        let r = y.add_root("C:", meta_dir());
+        for i in 0..40_000u32 {
+            y.push(r, format!("{i}.txt").as_bytes(), meta_file(1, 1));
+        }
+        for i in 0..100u32 {
+            y.push(r, format!("twin{}.ini", i % 60).as_bytes(), meta_file(1, 1));
+        }
+        assert_eq!(find(&y, "ext:ini !dupe:").len(), 20);
+    }
+
+    #[test]
+    fn folders_added_as_roots() {
+        let mut x = crate::index::Index::new();
+        let nas = x.add_root(r"\\nas\media", meta_dir());
+        let movies = x.push(nas, b"Movies", meta_dir());
+        x.push(movies, b"Heat.mkv", meta_file(1, 1));
+        let photos = x.add_root(r"E:\Photos\2020", meta_dir());
+        x.push(photos, b"a.jpg", meta_file(1, 1));
+        let all = vec![r"E:\Photos\2020", r"E:\Photos\2020\a.jpg"];
+        assert_eq!(find(&x, r"\\nas\media\movies"), vec![r"\\nas\media\Movies", r"\\nas\media\Movies\Heat.mkv"]);
+        assert_eq!(find(&x, r"nas\media\").len(), 2);
+        assert_eq!(find(&x, r"photos\2020"), all);
+        assert_eq!(find(&x, r"photos\2020\"), vec![r"E:\Photos\2020\a.jpg"]);
+        assert_eq!(find(&x, r"photos\"), all, "the text is in the root's own path");
+        assert_eq!(find(&x, r"e:\photos\2020\a"), vec![r"E:\Photos\2020\a.jpg"]);
+        assert_eq!(find(&x, r"wfn:e:\photos\2020"), vec![r"E:\Photos\2020"]);
+        assert_eq!(find(&x, r"startwith:e:\photos\2020\a"), vec![r"E:\Photos\2020\a.jpg"]);
+        // The same one entry at a time (after a selective first term) as over everything.
+        assert_eq!(find(&x, r"*.mkv nas\media\movies"), vec![r"\\nas\media\Movies\Heat.mkv"]);
     }
 
     /// The same answers entry by entry (after a selective first term) as over everything at once.

@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::Controls::{
     LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, LVN_ODFINDITEMW,
     LVNI_FOCUSED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP, LVS_OWNERDATA, LVS_REPORT,
     LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, LVSIL_SMALL, NM_CUSTOMDRAW,
-    NM_RCLICK, NMHDR, NMLISTVIEW, NMLVDISPINFOW, EM_GETSEL, EM_REPLACESEL, EM_SETCUEBANNER, EM_SETSEL,
+    LVM_GETSELECTEDCOUNT, LVM_SETSELECTIONMARK, NM_CLICK, NMHDR, NMLISTVIEW, NMLVDISPINFOW, EM_GETSEL, EM_REPLACESEL, EM_SETCUEBANNER, EM_SETSEL,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -50,6 +50,7 @@ use windows_sys::w;
 use crate::config::Settings;
 use crate::priority;
 use searchform::engine::{Engine, Query, Results};
+use searchform::index::filetime;
 use searchform::index::sort::SortKey;
 use searchform::search::Mods;
 use searchform::win::{self, thousands, wide};
@@ -64,7 +65,11 @@ pub const WM_UPDATE: u32 = WM_APP + 6;
 pub const WM_SERVICE: u32 = WM_APP + 7;
 /// A file's own icon was loaded (wparam: entry id, lparam: epoch << 32 | icon index).
 pub const WM_ICON: u32 = WM_APP + 8;
-pub const MAIN_CLASS: &str = "SearchForm.Main";
+pub fn main_class() -> String {
+    format!("SearchForm.Main{}", win::instance())
+}
+/// WM_COPYDATA from another start with `--search`: the text (UTF-16) to search for.
+const SEARCH_TEXT: usize = 0x5346_5354;
 
 const TIMER_RESEARCH: usize = 1;
 const TIMER_STATUS: usize = 2;
@@ -168,6 +173,10 @@ pub struct App {
     stale: bool,
     /// A refresh after index changes is scheduled.
     refresh_armed: bool,
+    /// When the list was last clicked: rows stay where they are while that may be the start of a double-click.
+    clicked: Option<Instant>,
+    /// Enter was pressed before the results of what was typed came: the command to run once they are there.
+    pending: Option<u32>,
     edit_brush: windows_sys::Win32::Graphics::Gdi::HBRUSH,
     pub update: Option<crate::update::UpdateCheckResult>,
     menus: menu::Dynamic,
@@ -217,17 +226,26 @@ impl App {
         self.stale = false;
     }
 
+    /// What is shown is what the search box and the toggles say now, from the index as it is now.
+    fn settled(&self) -> bool {
+        self.shown.as_ref() == Some(&self.query()) && self.results.epoch == self.engine.index.read().unwrap_or_else(|p| p.into_inner()).epoch
+    }
+
     fn on_results(&mut self, seq: u64, q: Query, r: Results) {
         if seq != self.seq {
             return;
         }
         let same = self.shown.as_ref() == Some(&q);
-        // The same search again (the index changed): keep the selection on the same files.
-        let keep: Vec<u32> = if same {
-            list::selected_rows(self.list).into_iter().filter_map(|row| self.results.ids.get(row)).take(1000).collect()
-        } else {
-            Vec::new()
-        };
+        // The same search again (the index changed): the selection and the focus stay on the same files, or on
+        // everything if everything was selected.
+        let selected = list::send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) as usize;
+        let all = same && selected > 1 && selected == self.results.ids.len();
+        let (mut keep, mut focused) = (Vec::new(), None);
+        if same && !all {
+            keep = self.selected_ids();
+            let row = list::send(self.list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
+            focused = if row >= 0 { self.results.ids.get(row as usize) } else { None };
+        }
         let n = r.ids.len();
         // Not sorted yet (a drive was just indexed): look again in two seconds.
         if r.ids.unsorted() && !self.refresh_armed {
@@ -238,17 +256,26 @@ impl App {
         self.shown = Some(q);
         let flags = if same { LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL } else { 0 };
         list::send(self.list, LVM_SETITEMCOUNT, n, flags as isize);
-        if same {
-            if !keep.is_empty() {
+        if all {
+            set_state(self.list, usize::MAX, LVIS_SELECTED, LVIS_SELECTED);
+        } else if same {
+            let want: std::collections::HashSet<u32> = keep.into_iter().collect();
+            let mut left = want.len() + focused.is_some_and(|f| !want.contains(&f)) as usize;
+            if left > 0 {
                 set_state(self.list, usize::MAX, 0, LVIS_SELECTED | LVIS_FOCUSED);
-                let want: std::collections::HashSet<u32> = keep.iter().copied().collect();
-                let mut first = true;
-                for (row, id) in self.results.ids.iter().enumerate() {
-                    if want.contains(&id) {
-                        let st = if first { LVIS_SELECTED | LVIS_FOCUSED } else { LVIS_SELECTED };
-                        set_state(self.list, row, st, st);
-                        first = false;
-                    }
+            }
+            for (row, id) in self.results.ids.iter().enumerate() {
+                if left == 0 {
+                    break;
+                }
+                let mut state = if want.contains(&id) { LVIS_SELECTED } else { 0 };
+                if focused == Some(id) {
+                    state |= LVIS_FOCUSED;
+                    list::send(self.list, LVM_SETSELECTIONMARK, 0, row as isize); // where Shift+arrows select from
+                }
+                if state != 0 {
+                    set_state(self.list, row, state, state);
+                    left -= 1;
                 }
             }
         } else {
@@ -419,7 +446,7 @@ impl App {
                 for row in list::selected_rows(self.list) {
                     if let Some(id) = self.results.ids.get(row) {
                         if (id as usize) < idx.len() {
-                            bytes += idx.size[id as usize];
+                            bytes += idx.size(id);
                         }
                     }
                 }
@@ -437,6 +464,9 @@ impl App {
         if !st.indexing.is_empty() {
             let parts: Vec<String> = st.indexing.iter().map(|(r, n)| format!("{r} {}", thousands(*n))).collect();
             return format!("Indexing {}…", parts.join(", "));
+        }
+        if !st.unread.is_empty() {
+            return format!("{} can't be read; trying again later", st.unread.join(", "));
         }
         if let Some(u) = &self.update {
             if u.can_download {
@@ -541,6 +571,8 @@ impl App {
             SetFocus(self.edit);
             SendMessageW(self.edit, EM_SETSEL, 0, -1);
         }
+        // The WM_SIZE of a restored window came while the state was borrowed (this call): it was skipped.
+        self.layout();
         self.visible = true;
         if self.stale || self.shown.is_none() {
             self.search();
@@ -552,6 +584,7 @@ impl App {
         // SAFETY: our window.
         unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         self.visible = false;
+        self.settings.save(); // it may be there until Windows shuts down
         priority::lower();
     }
 
@@ -576,15 +609,18 @@ impl App {
         self.settings.history.truncate(50);
     }
 
-    fn register_hotkey(&self) {
+    /// False if another program has the hotkey.
+    fn register_hotkey(&self) -> bool {
         // SAFETY: our window, our id.
         unsafe {
             UnregisterHotKey(self.hwnd, HOTKEY_ID);
             let (mods, vk) = self.settings.hotkey;
             if vk != 0 && RegisterHotKey(self.hwnd, HOTKEY_ID, mods | MOD_NOREPEAT, vk) == 0 {
                 win::log("the hotkey is taken by another program");
+                return false;
             }
         }
+        true
     }
 }
 
@@ -634,6 +670,7 @@ const ID_REVEAL: u32 = 2;
 const ID_COPY_PATH: u32 = 3;
 const ID_COPY_NAME: u32 = 4;
 const ID_COPY_FILES: u32 = 5;
+const ID_PROPERTIES: u32 = 6;
 
 fn context_menu(hwnd: HWND, at_cursor: bool) {
     let Some((paths, list)) = with_app(|a| (a.selected_paths(), a.list)) else { return };
@@ -666,11 +703,16 @@ fn context_menu(hwnd: HWND, at_cursor: bool) {
 }
 
 fn command(hwnd: HWND, id: u32, paths: &[String]) {
+    if paths.is_empty() {
+        return; // (copying nothing would empty the clipboard)
+    }
     match id {
         ID_OPEN => {
             with_app(|a| a.remember_search());
             for p in paths.iter().take(16) {
-                shell::open(p);
+                if !shell::open(hwnd, p) {
+                    break;
+                }
             }
         }
         ID_REVEAL => {
@@ -689,7 +731,21 @@ fn command(hwnd: HWND, id: u32, paths: &[String]) {
         ID_COPY_FILES => {
             shell::copy_files(hwnd, paths);
         }
+        ID_PROPERTIES => shell::properties(&paths[0]),
         _ => {}
+    }
+}
+
+/// Moves files to the Recycle Bin. Never a whole drive or an added folder: those are SearchForm's roots, not files
+/// of a search.
+fn recycle(hwnd: HWND, paths: &[String]) {
+    let roots = with_app(|a| a.engine.index.read().unwrap_or_else(|p| p.into_inner()).roots.iter().map(|r| r.path.to_lowercase()).collect::<Vec<_>>()).unwrap_or_default();
+    if let Some(p) = paths.iter().find(|p| roots.contains(&p.to_lowercase())) {
+        message_box(hwnd, &format!("{p} is a whole indexed drive or folder: SearchForm doesn't delete those."), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if !paths.is_empty() && shell::recycle(hwnd, paths) {
+        with_app(|a| a.search());
     }
 }
 
@@ -757,7 +813,7 @@ fn load_search(text: &str) {
 
 /// Writes the current results to a file: Everything File List (.efu), CSV or plain full paths (.txt).
 fn export(hwnd: HWND) {
-    use windows_sys::Win32::UI::Controls::Dialogs::{GetSaveFileNameW, OFN_EXPLORER, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW};
+    use windows_sys::Win32::UI::Controls::Dialogs::{GetSaveFileNameW, OFN_EXPLORER, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW};
     let mut file = [0u16; 1024];
     for (d, s) in file.iter_mut().zip("Search results.efu".encode_utf16()) {
         *d = s;
@@ -771,53 +827,68 @@ fn export(hwnd: HWND) {
     ofn.lpstrFile = file.as_mut_ptr();
     ofn.nMaxFile = file.len() as u32;
     ofn.lpstrDefExt = ext.as_ptr();
-    ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     // SAFETY: a filled-in OPENFILENAMEW with buffers that outlive the modal dialog.
     if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
         return;
     }
     let path = win::from_wide(&file);
+    let Some((ids, epoch, engine)) = with_app(|a| (a.results.ids.clone(), a.results.epoch, a.engine.clone())) else { return };
+    let h = hwnd as usize;
+    std::thread::spawn(move || {
+        let text = match write_results(&path, &engine, &ids, epoch) {
+            Ok(n) => format!("{} results saved to {path}.", thousands(n)),
+            Err(e) => format!("The results couldn't be saved to {path}: {e}"),
+        };
+        tray::notify(h as HWND, "SearchForm", &text);
+    });
+}
+
+/// Writes results in the form its file type says, a few thousand at a time.
+fn write_results(path: &str, engine: &Engine, ids: &searchform::index::sort::Ids, epoch: u64) -> std::io::Result<u64> {
+    use std::io::Write;
     let kind = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    let Some(text) = with_app(|a| {
-        let idx = a.engine.index.read().unwrap_or_else(|p| p.into_inner());
-        if idx.epoch != a.results.epoch {
-            return None;
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    match kind.as_str() {
+        "csv" => out.write_all("\u{feff}Name,Path,Size,Date Modified\r\n".as_bytes())?,
+        "txt" => {}
+        _ => out.write_all("\u{feff}Filename,Size,Date Modified,Date Created,Attributes\r\n".as_bytes())?,
+    }
+    let (mut row, mut written) = (0, 0);
+    while row < ids.len() {
+        let mut text = String::new();
+        let idx = engine.index.read().unwrap_or_else(|p| p.into_inner());
+        if idx.epoch != epoch {
+            return Err(std::io::Error::other("the index was rebuilt meanwhile; export again"));
         }
-        let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-        let mut out = String::with_capacity(a.results.ids.len() * 80);
-        match kind.as_str() {
-            "csv" => out.push_str("\u{feff}Name,Path,Size,Date Modified\r\n"),
-            "txt" => {}
-            _ => out.push_str("\u{feff}Filename,Size,Date Modified,Date Created,Attributes\r\n"),
-        }
-        for id in a.results.ids.iter() {
-            if id as usize >= idx.len() {
+        for id in (row..ids.len()).take(4096).filter_map(|r| ids.get(r)) {
+            let i = id as usize;
+            if i >= idx.len() {
                 continue;
             }
-            let i = id as usize;
             match kind.as_str() {
-                "csv" => out.push_str(&format!(
+                "csv" => text.push_str(&format!(
                     "{},{},{},{}\r\n",
                     quote(&searchform::index::wtf8_lossy(idx.name(id))),
                     quote(&idx.parent_path(id)),
-                    idx.size[i],
-                    win::format_filetime(idx.mtime[i])
+                    idx.size(id),
+                    win::format_filetime(filetime(idx.mtime[i]))
                 )),
                 "txt" => {
-                    out.push_str(&idx.path(id));
-                    out.push_str("\r\n");
+                    text.push_str(&idx.path(id));
+                    text.push_str("\r\n");
                 }
-                _ => out.push_str(&format!("{},{},{},{},{}\r\n", quote(&idx.path(id)), idx.size[i], idx.mtime[i], idx.ctime[i], idx.attr[i])),
+                _ => text.push_str(&format!("{},{},{},{},{}\r\n", quote(&idx.path(id)), idx.size(id), filetime(idx.mtime[i]), filetime(idx.ctime[i]), idx.attr(id))),
             }
+            written += 1;
         }
-        Some(out)
-    })
-    .flatten() else {
-        return;
-    };
-    if let Err(e) = std::fs::write(&path, text) {
-        message_box(hwnd, &format!("The results couldn't be saved: {e}"), MB_OK | MB_ICONERROR);
+        drop(idx);
+        row += 4096;
+        out.write_all(text.as_bytes())?;
     }
+    out.flush()?;
+    Ok(written)
 }
 
 /// A menu bar (or tray menu) command.
@@ -847,17 +918,8 @@ fn run_menu(hwnd: HWND, id: u32) {
                 }
             });
         }
-        DELETE => {
-            let p = selected();
-            if !p.is_empty() && shell::recycle(hwnd, &p) {
-                with_app(|a| a.search());
-            }
-        }
-        PROPERTIES => {
-            if let Some(p) = selected().first() {
-                shell::properties(p);
-            }
-        }
+        DELETE => recycle(hwnd, &selected()),
+        PROPERTIES => command(hwnd, ID_PROPERTIES, &selected()),
         i if (SORT..SORT + SORTS.len() as u32).contains(&i) => {
             let key = SORTS[(i - SORT) as usize];
             with_app(|a| {
@@ -1096,9 +1158,18 @@ fn pre_translate(msg: &MSG) -> bool {
                 return true;
             }
             VK_RETURN => {
-                let path = with_app(|a| a.current_path()).flatten();
+                let id = if alt { ID_PROPERTIES } else if ctrl { ID_REVEAL } else { ID_OPEN };
+                // Not on an earlier search's results: if those are still shown, on this one's once they come.
+                let path = with_app(|a| {
+                    if a.settled() {
+                        return a.current_path();
+                    }
+                    a.pending = Some(id);
+                    None
+                })
+                .flatten();
                 if let Some(p) = path {
-                    if ctrl { command(hwnd, ID_REVEAL, &[p]) } else { command(hwnd, ID_OPEN, &[p]) }
+                    command(hwnd, id, &[p]);
                 }
                 return true;
             }
@@ -1136,23 +1207,11 @@ fn pre_translate(msg: &MSG) -> bool {
         let paths = || with_app(|a| a.selected_paths()).unwrap_or_default();
         match vk {
             VK_RETURN => {
-                let p = paths();
-                if alt {
-                    if let Some(p) = p.first() {
-                        shell::properties(p);
-                    }
-                } else if ctrl {
-                    command(hwnd, ID_REVEAL, &p);
-                } else {
-                    command(hwnd, ID_OPEN, &p);
-                }
+                command(hwnd, if alt { ID_PROPERTIES } else if ctrl { ID_REVEAL } else { ID_OPEN }, &paths());
                 return true;
             }
             VK_DELETE => {
-                let p = paths();
-                if !p.is_empty() && shell::recycle(hwnd, &p) {
-                    with_app(|a| a.search());
-                }
+                recycle(hwnd, &paths());
                 return true;
             }
             0x43 if ctrl => {
@@ -1223,7 +1282,9 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             Some(0)
         }
         WM_SIZE => {
-            with_app(|a| a.layout());
+            if wparam as u32 != SIZE_MINIMIZED {
+                with_app(|a| a.layout());
+            }
             Some(0)
         }
         WM_GETMINMAXINFO => {
@@ -1260,6 +1321,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             }
             if code == EN_CHANGE {
                 with_app(|a| {
+                    a.pending = None;
                     a.search();
                     a.update_title();
                 });
@@ -1347,6 +1409,12 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
                 TIMER_RESEARCH => {
                     unsafe { KillTimer(hwnd, TIMER_RESEARCH) };
                     with_app(|a| {
+                        // Not between the two clicks of a double-click: the second would open what moved there.
+                        let double = std::time::Duration::from_millis(unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
+                        if let Some(left) = a.clicked.and_then(|t| double.checked_sub(t.elapsed())) {
+                            unsafe { SetTimer(hwnd, TIMER_RESEARCH, left.as_millis() as u32 + 1, None) };
+                            return;
+                        }
                         a.refresh_armed = false;
                         if a.visible {
                             a.search();
@@ -1389,8 +1457,28 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             // SAFETY: posted by the search thread with a boxed (Query, Results) it handed over.
             let boxed = unsafe { Box::from_raw(lparam as *mut (Query, Results)) };
             let (q, r) = *boxed;
-            with_app(|a| a.on_results(wparam as u64, q, r));
+            // (Results dropped here if the window is in the middle of something.)
+            let ready = with_app(|a| {
+                a.on_results(wparam as u64, q, r);
+                if a.settled() { a.pending.take().zip(a.current_path()) } else { None }
+            })
+            .flatten();
+            if let Some((id, p)) = ready {
+                command(hwnd, id, &[p]);
+            }
             Some(0)
+        }
+        WM_COPYDATA => {
+            // SAFETY: WM_COPYDATA's lparam is a COPYDATASTRUCT valid for this call.
+            let cds = unsafe { &*(lparam as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT) };
+            if cds.dwData != SEARCH_TEXT || cds.lpData.is_null() {
+                return None;
+            }
+            // SAFETY: that many bytes of UTF-16 at lpData (sent by `send_search`).
+            let w = unsafe { std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2) };
+            load_search(&win::from_wide(w));
+            with_app(|a| a.show());
+            Some(1)
         }
         WM_ENGINE => {
             with_app(|a| {
@@ -1420,7 +1508,8 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         tray::WM_TRAY => {
             let event = (lparam & 0xFFFF) as u32;
             match event {
-                WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => {
+                // (Not WM_LBUTTONUP, which comes as well: the window would show and hide again.)
+                NIN_SELECT | NIN_KEYSELECT => {
                     with_app(|a| if a.visible && unsafe { GetForegroundWindow() } == a.hwnd { a.hide() } else { a.show() });
                 }
                 WM_CONTEXTMENU | WM_RBUTTONUP => {
@@ -1481,12 +1570,24 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         WM_CLOSE => {
             let background = with_app(|a| a.settings.run_in_background).unwrap_or(false);
             if background {
-                with_app(|a| {
-                    a.hide();
-                    a.settings.save();
-                });
+                with_app(|a| a.hide());
             } else {
                 quit(hwnd);
+            }
+            Some(0)
+        }
+        WM_QUERYENDSESSION => Some(1),
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                with_app(|a| {
+                    a.remember_window();
+                    a.settings.save();
+                });
+                // Setup asks an app to close this way: then exit in full. When Windows shuts down there is no time to
+                // save the index; the next start reads what changed since from the drives' journals.
+                if lparam as u32 & ENDSESSION_CLOSEAPP != 0 {
+                    quit(hwnd);
+                }
             }
             Some(0)
         }
@@ -1601,11 +1702,22 @@ fn on_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
             }
             Some(0)
         }
-        NM_RCLICK => {
-            context_menu(hwnd, true);
-            Some(0)
+        NM_CLICK => {
+            with_app(|a| a.clicked = Some(Instant::now()));
+            None
         }
+        // (A right-click comes as WM_CONTEXTMENU next; a menu here would be the first of two.)
         _ => None,
+    }
+}
+
+/// Shows the window of a SearchForm already running with this text in its search box.
+pub fn send_search(hwnd: HWND, text: &str) {
+    let w = wide(text);
+    let cds = windows_sys::Win32::System::DataExchange::COPYDATASTRUCT { dwData: SEARCH_TEXT, cbData: (w.len() * 2) as u32, lpData: w.as_ptr() as *mut _ };
+    // SAFETY: the text outlives the synchronous send, which gives up on a hung window.
+    unsafe {
+        SendMessageTimeoutW(hwnd, WM_COPYDATA, 0, &cds as *const _ as isize, SMTO_ABORTIFHUNG, 5000, std::ptr::null_mut());
     }
 }
 
@@ -1629,7 +1741,7 @@ pub fn run(start: Start) -> i32 {
     }
     let settings = Settings::load();
     let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
-    let class = wide(MAIN_CLASS);
+    let class = wide(&main_class());
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
@@ -1642,7 +1754,15 @@ pub fn run(start: Start) -> i32 {
         ..unsafe { std::mem::zeroed() }
     };
     unsafe { RegisterClassExW(&wc) };
-    let (x, y, w, h, maximized) = settings.window.unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT, 1000, 640, false));
+    let (x, y, w, h, maximized) = settings
+        .window
+        .filter(|&(x, y, w, h, _)| {
+            // On a monitor that is still there (not one unplugged since).
+            let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
+            // SAFETY: plain call.
+            !unsafe { windows_sys::Win32::Graphics::Gdi::MonitorFromRect(&r, windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL) }.is_null()
+        })
+        .unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT, 1000, 640, false));
     let title = wide("SearchForm");
     let (bar, menus) = menu::build();
     // SAFETY: creating our main window (hidden until shown) with its menu bar.
@@ -1725,6 +1845,8 @@ pub fn run(start: Start) -> i32 {
         visible: false,
         stale: true,
         refresh_armed: false,
+        clicked: None,
+        pending: None,
         edit_brush,
         update: None,
         menus,
@@ -1757,6 +1879,7 @@ pub fn run(start: Start) -> i32 {
             a.show();
             if maximized {
                 unsafe { ShowWindow(a.hwnd, SW_MAXIMIZE) };
+                a.layout(); // (as in `show`)
             }
         });
     }
@@ -1780,7 +1903,10 @@ pub fn run(start: Start) -> i32 {
         stop();
     }
     with_app(|a| a.settings.save());
+    // The index is saved now: at the tray's very low I/O priority that can take minutes.
+    priority::raise();
     engine.shutdown();
     win::log(&format!("exit (saved in {:.1?})", t.elapsed()));
+    crate::update::run_installer();
     0
 }

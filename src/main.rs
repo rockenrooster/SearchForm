@@ -12,7 +12,7 @@ mod ui;
 mod update;
 
 use searchform::win::{self, wide};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, PostMessageW};
 
@@ -22,13 +22,13 @@ pub const VERSION: &str = env!("APP_VERSION");
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
 fn running_window() -> Option<windows_sys::Win32::Foundation::HWND> {
-    let class = wide(ui::MAIN_CLASS);
+    let class = wide(&ui::main_class());
     // SAFETY: NUL-terminated class name.
     let h = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
     (!h.is_null()).then_some(h)
 }
 
-/// `--quit`: asks the running SearchForm to exit and waits (up to 20 s) until it has.
+/// `--quit`: asks the running SearchForm to exit and waits (up to a minute: it saves the index) until it has.
 fn quit_running() -> i32 {
     let Some(h) = running_window() else { return 0 };
     let mut pid = 0u32;
@@ -38,7 +38,7 @@ fn quit_running() -> i32 {
         let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
         PostMessageW(h, ui::WM_QUIT_APP, 0, 0);
         if !process.is_null() {
-            let r = WaitForSingleObject(process, 20_000);
+            let r = WaitForSingleObject(process, 60_000);
             CloseHandle(process);
             return if r == WAIT_OBJECT_0 { 0 } else { 1 };
         }
@@ -115,17 +115,28 @@ fn main() {
     if has("--diag") {
         std::process::exit(diag(value("--diag").as_deref()));
     }
-    // One SearchForm per user session: a second start brings the first one's window up.
-    let name = wide("Local\\SearchForm.Instance");
-    // SAFETY: a named mutex held for the life of the process.
-    let _mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    // One SearchForm per user session: a second start brings the first one's window up (with its search).
+    let name = wide(&format!("Local\\SearchForm.Instance{}", win::instance()));
+    // SAFETY: a named mutex owned for the life of the process.
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         if let Some(h) = running_window() {
-            if !has("--autostart") && !has("--updated") {
-                unsafe { PostMessageW(h, ui::WM_SHOW, 0, 0) };
+            if has("--autostart") || has("--updated") {
+                return;
             }
+            match value("--search").or_else(|| value("-s")) {
+                Some(q) => ui::send_search(h, &q),
+                None => unsafe {
+                    PostMessageW(h, ui::WM_SHOW, 0, 0);
+                },
+            }
+            return;
         }
-        return;
+        // Without a window, it is exiting (saving the index): start when it is gone.
+        let r = unsafe { WaitForSingleObject(mutex, 60_000) };
+        if r != WAIT_OBJECT_0 && r != WAIT_ABANDONED {
+            return;
+        }
     }
     win::log(&format!("start {VERSION} {}", args.join(" ")));
     let hidden = has("--autostart") || has("--updated");

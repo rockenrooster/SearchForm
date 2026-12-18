@@ -24,8 +24,10 @@ const ERROR_JOURNAL_NOT_ACTIVE: u32 = 1179;
 const ERROR_JOURNAL_DELETE_IN_PROGRESS: u32 = 1178;
 const ERROR_JOURNAL_ENTRY_DELETED: u32 = 1181;
 
-const REASON_RENAME_OLD_NAME: u32 = 0x1000;
+const REASON_FILE_CREATE: u32 = 0x100;
 const REASON_FILE_DELETE: u32 = 0x200;
+const REASON_RENAME_OLD_NAME: u32 = 0x1000;
+const REASON_RENAME_NEW_NAME: u32 = 0x2000;
 const ATTR_DIRECTORY: u32 = 0x10;
 
 #[derive(Debug)]
@@ -38,6 +40,8 @@ pub enum JournalError {
 }
 
 pub struct Journal {
+    volume: Vec<u16>,
+    /// The volume's root folder; not open between reads once nothing changes (see [`Journal::release`]).
     root: HANDLE,
     pub id: u64,
     pub first_usn: i64,
@@ -50,40 +54,59 @@ unsafe impl Send for Journal {}
 
 impl Drop for Journal {
     fn drop(&mut self) {
-        // SAFETY: opened in `open`.
-        unsafe { CloseHandle(self.root) };
+        self.release();
     }
 }
 
-/// What changed: folders (by ID) whose contents changed, and folders that moved or went (their cached paths die).
+/// What changed, by file ID: folders whose contents changed, and folders made or renamed into their name (one of
+/// the same name that the index has is another folder).
 #[derive(Default, Debug)]
 pub struct Batch {
     pub dirty_folders: Vec<u64>,
+    pub fresh: Vec<u64>,
     pub next_usn: i64,
+}
+
+fn open_root(volume: &[u16]) -> io::Result<HANDLE> {
+    // SAFETY: a NUL-terminated path; the handle is closed by `release`.
+    let h = unsafe {
+        CreateFileW(
+            volume.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) } else { Ok(h) }
 }
 
 impl Journal {
     /// Opens `volume` (`\\?\Volume{guid}\` or `C:\`).
     pub fn open(volume: &str) -> Result<Journal, JournalError> {
-        let path = wide(volume);
-        // SAFETY: NUL-terminated path; the handle is owned by the Journal.
-        let h = unsafe {
-            CreateFileW(
-                path.as_ptr(),
-                FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
-                std::ptr::null_mut(),
-            )
-        };
-        if h == INVALID_HANDLE_VALUE {
-            return Err(JournalError::Io(io::Error::last_os_error()));
-        }
-        let mut j = Journal { root: h, id: 0, first_usn: 0, next_usn: 0, names: HashMap::new() };
+        let volume = wide(volume);
+        let root = open_root(&volume).map_err(JournalError::Io)?;
+        let mut j = Journal { volume, root, id: 0, first_usn: 0, next_usn: 0, names: HashMap::new() };
         j.query()?;
         Ok(j)
+    }
+
+    /// Closes the volume until the next read: an open handle keeps Windows from ejecting a USB disk.
+    pub fn release(&mut self) {
+        if self.root != INVALID_HANDLE_VALUE {
+            // SAFETY: opened by `open_root`.
+            unsafe { CloseHandle(self.root) };
+            self.root = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    fn handle(&mut self) -> io::Result<HANDLE> {
+        if self.root == INVALID_HANDLE_VALUE {
+            self.root = open_root(&self.volume)?;
+        }
+        Ok(self.root)
     }
 
     fn query(&mut self) -> Result<(), JournalError> {
@@ -128,10 +151,11 @@ impl Journal {
         input[32..40].copy_from_slice(&journal_id.to_le_bytes());
         let mut buf = vec![0u64; 64 * 1024 / 8];
         let mut got = 0u32;
+        let h = self.handle().map_err(JournalError::Io)?;
         // SAFETY: input and output buffers of the stated sizes.
         let ok = unsafe {
             DeviceIoControl(
-                self.root,
+                h,
                 FSCTL_READ_UNPRIVILEGED_USN_JOURNAL,
                 input.as_ptr().cast(),
                 input.len() as u32,
@@ -173,24 +197,27 @@ impl Journal {
                 let parent = u64::from_le_bytes(r[16..24].try_into().unwrap());
                 let reason = u32::from_le_bytes(r[40..44].try_into().unwrap());
                 let attrs = u32::from_le_bytes(r[52..56].try_into().unwrap());
-                if attrs & ATTR_DIRECTORY != 0 && reason & (REASON_RENAME_OLD_NAME | REASON_FILE_DELETE) != 0 {
-                    // The folder's path changes: forget it, and anything cached below it.
-                    self.forget(frn);
+                if attrs & ATTR_DIRECTORY != 0 {
+                    // A renamed or moved folder: the path of everything below it changed, and which cached
+                    // folders are below it isn't known. A deleted one takes only its own path with it.
+                    if reason & REASON_RENAME_OLD_NAME != 0 {
+                        self.names.clear();
+                    } else if reason & REASON_FILE_DELETE != 0 {
+                        self.names.remove(&frn);
+                    }
+                    if reason & (REASON_FILE_CREATE | REASON_RENAME_NEW_NAME) != 0 {
+                        b.fresh.push(frn);
+                    }
                 }
                 b.dirty_folders.push(parent);
             }
             off += len;
         }
-        b.dirty_folders.sort_unstable();
-        b.dirty_folders.dedup();
-        b
-    }
-
-    fn forget(&mut self, frn: u64) {
-        if self.names.remove(&frn).is_some() {
-            // Paths below it are stale too; a moved folder is rare, so clear everything.
-            self.names.clear();
+        for v in [&mut b.dirty_folders, &mut b.fresh] {
+            v.sort_unstable();
+            v.dedup();
         }
+        b
     }
 
     /// The path (from the volume's root, `\Users\x`) of the folder with this ID, or None if it is gone.
@@ -206,7 +233,8 @@ impl Journal {
         p
     }
 
-    fn resolve(&self, frn: u64) -> Option<String> {
+    fn resolve(&mut self, frn: u64) -> Option<String> {
+        let root = self.handle().ok()?;
         let mut id: FILE_ID_DESCRIPTOR = unsafe { std::mem::zeroed() };
         id.dwSize = std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32;
         id.Type = FileIdType;
@@ -214,7 +242,7 @@ impl Journal {
         // SAFETY: a valid descriptor; no access rights are needed to read the name.
         let h = unsafe {
             OpenFileById(
-                self.root,
+                root,
                 &id,
                 0,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -262,24 +290,42 @@ mod tests {
         };
         let start = j.next_usn;
         std::fs::write(dir.join("hello.txt"), b"x").unwrap();
-        let mut from = start;
-        let mut found = false;
-        for _ in 0..50 {
-            let b = j.read(j.id, from).unwrap();
-            for f in &b.dirty_folders {
-                if let Some(p) = j.folder_path(*f) {
-                    if want.ends_with(&p.to_ascii_lowercase()) {
-                        found = true;
-                    }
+        // The folders reported from `from` on, and the new ones, each released after (as between polls).
+        let seen = |j: &mut Journal, from: i64| {
+            let (mut from, mut dirty, mut fresh) = (from, Vec::new(), Vec::new());
+            loop {
+                let b = j.read(j.id, from).unwrap();
+                dirty.extend(b.dirty_folders.iter().filter_map(|&f| j.folder_path(f)).map(|p| p.to_ascii_lowercase()));
+                fresh.extend(b.fresh.iter().filter_map(|&f| j.folder_path(f)).map(|p| p.to_ascii_lowercase()));
+                if b.next_usn == from {
+                    j.release();
+                    return (from, dirty, fresh);
                 }
+                from = b.next_usn;
             }
-            if b.next_usn == from || found {
-                break;
-            }
-            from = b.next_usn;
-        }
+        };
+        let (from, dirty, _) = seen(&mut j, start);
+        assert!(dirty.iter().any(|p| want.ends_with(p.as_str())), "the temp folder's change was not seen");
+        // A folder renamed while only a folder below it is known by path: later changes there have the new path.
+        std::fs::create_dir_all(dir.join("app").join("src")).unwrap();
+        let (from, _, fresh) = seen(&mut j, from);
+        assert!(fresh.iter().any(|p| p.ends_with("\\app\\src")), "new folders are reported: {fresh:?}");
+        std::fs::write(dir.join("app").join("src").join("a.rs"), b"x").unwrap();
+        let (from, dirty, _) = seen(&mut j, from);
+        assert!(dirty.iter().any(|p| p.ends_with("\\app\\src")), "{dirty:?}");
+        std::fs::rename(dir.join("app"), dir.join("app2")).unwrap();
+        std::fs::write(dir.join("app2").join("src").join("b.rs"), b"x").unwrap();
+        let (from, dirty, fresh) = seen(&mut j, from);
+        assert!(dirty.iter().any(|p| p.ends_with("\\app2\\src")), "the new path is found: {dirty:?}");
+        assert!(!dirty.iter().any(|p| p.ends_with("\\app\\src")), "{dirty:?}");
+        assert!(fresh.iter().any(|p| p.ends_with("\\app2")), "{fresh:?}");
+        // A hard link made in another folder: that folder has a new name in it.
+        std::fs::create_dir_all(dir.join("links")).unwrap();
+        let (from, _, _) = seen(&mut j, from);
+        std::fs::hard_link(dir.join("app2").join("src").join("b.rs"), dir.join("links").join("b.rs")).unwrap();
+        let (from, dirty, _) = seen(&mut j, from);
+        assert!(dirty.iter().any(|p| p.ends_with("\\links")), "the link's folder is reported: {dirty:?}");
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(found, "the temp folder's change was not seen");
         assert!(matches!(j.read(j.id ^ 1, from), Err(JournalError::Lost)));
     }
 }

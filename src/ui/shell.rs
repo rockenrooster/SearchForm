@@ -19,11 +19,11 @@ use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, O
 use windows_sys::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::Controls::{HIMAGELIST, ILD_TRANSPARENT, ImageList_Draw};
 use windows_sys::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW, SHGFI_SMALLICON,
-    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, ShellExecuteW,
+    FO_DELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW,
+    SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, ShellExecuteExW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL, TPM_RETURNCMD,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, MB_ICONWARNING, MB_OK, MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenuEx,
 };
 use windows_sys::w;
@@ -31,18 +31,46 @@ use windows_sys::w;
 use crate::priority;
 use searchform::win::wide;
 
-/// Opens a file or folder as a double-click in Explorer would.
-pub fn open(path: &str) -> bool {
-    let p = wide(path);
-    // SAFETY: NUL-terminated strings; ShellExecute returns > 32 on success.
-    priority::normal_for(|| unsafe {
-        ShellExecuteW(std::ptr::null_mut(), w!("open"), p.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) as isize > 32
-    })
+/// A path as Windows takes it: `C:` is a drive here, but the current folder on that drive to Windows.
+fn real_path(path: &str) -> String {
+    if path.len() == 2 && path.ends_with(':') { format!("{path}\\") } else { path.to_string() }
+}
+
+/// Opens a file or folder as a double-click in Explorer would: with its default action, in its own folder (programs
+/// and scripts look for their files there), and asking what to open it with if nothing is set for its type. False
+/// if it didn't open (the user is told why).
+pub fn open(hwnd: HWND, path: &str) -> bool {
+    const NO_ASSOCIATION: u32 = 1155;
+    const CANCELLED: u32 = 1223;
+    let path = real_path(path);
+    let file = wide(&path);
+    let folder = path.trim_end_matches('\\').rfind('\\').map(|i| wide(&path[..=i]));
+    let run = |verb: *const u16| -> u32 {
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_FLAG_NO_UI;
+        info.hwnd = hwnd;
+        info.lpVerb = verb;
+        info.lpFile = file.as_ptr();
+        info.lpDirectory = folder.as_ref().map_or(std::ptr::null(), |f| f.as_ptr());
+        info.nShow = SW_SHOWNORMAL;
+        // SAFETY: a filled-in SHELLEXECUTEINFOW with NUL-terminated strings that outlive the call.
+        unsafe { if ShellExecuteExW(&mut info) != 0 { 0 } else { windows_sys::Win32::Foundation::GetLastError() } }
+    };
+    let error = priority::normal_for(|| match run(std::ptr::null()) {
+        NO_ASSOCIATION => run(w!("openas")),
+        e => e,
+    });
+    if error != 0 && error != CANCELLED {
+        let why = std::io::Error::from_raw_os_error(error as i32);
+        super::message_box(hwnd, &format!("{path} couldn't be opened: {why}"), MB_OK | MB_ICONWARNING);
+    }
+    error == 0
 }
 
 /// Shows the file's or folder's Properties.
 pub fn properties(path: &str) {
-    let p = wide(path);
+    let p = wide(&real_path(path));
     // SAFETY: as above.
     priority::normal_for(|| unsafe {
         ShellExecuteW(std::ptr::null_mut(), w!("properties"), p.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
@@ -59,7 +87,7 @@ impl Drop for Pidl {
 }
 
 fn pidl(path: &str) -> Option<Pidl> {
-    let p = wide(path);
+    let p = wide(&real_path(path));
     let mut out: *mut ITEMIDLIST = std::ptr::null_mut();
     // SAFETY: NUL-terminated path; the PIDL is freed by Pidl's Drop.
     unsafe { SHParseDisplayName(PCWSTR(p.as_ptr()), None, &mut out, 0, None) }.ok()?;
@@ -70,7 +98,7 @@ fn pidl(path: &str) -> Option<Pidl> {
 pub fn reveal(path: &str) {
     let Some(item) = pidl(path) else {
         if let Some(i) = path.rfind('\\') {
-            open(&path[..i]);
+            open(std::ptr::null_mut(), &path[..i]);
         }
         return;
     };

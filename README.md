@@ -79,7 +79,7 @@ The toggles next to the search box (and *Search* menu) set Match case (Ctrl+I), 
 | Enter / double-click | Open |
 | Ctrl+Enter | Open the folder, with the file selected |
 | Ctrl+C / Ctrl+Shift+C | Copy the files / copy their full paths |
-| Delete | Move to the Recycle Bin (Windows asks first) |
+| Delete | Move to the Recycle Bin (Windows asks first if its Recycle Bin is set to) |
 | Alt+Enter | Properties |
 | Right-click | Explorer's context menu, with SearchForm's own items on top |
 | Drag | Drag the files out (to Explorer, an editor, a chat...) |
@@ -146,18 +146,19 @@ little changed, up to about 30 ms while a drive keeps changing). Run it yourself
   settings stay).
 - `%APPDATA%\SearchForm\settings.ini`: options, history and bookmarks, plain text. `searchform.log` beside it.
 - `%LOCALAPPDATA%\SearchForm\index.db`: the saved index with each drive's journal position, so a start is one read
-  (about 2 seconds for 10 million files) plus whatever changed meanwhile.
+  (about 45 bytes per file and folder: 520 MB for 11.6 million, unpacked in a quarter of a second) plus whatever
+  changed meanwhile.
 
 <details>
 <summary><b>How it stays out of the way</b></summary>
 
 - In the tray it runs at idle CPU priority with background I/O and memory priority (programs it opens start at normal
   priority); while its window is on screen, at normal priority, so searching stays instant under load.
-- The index is about 90 bytes per file and folder in memory (10.9 million: about 1 GB, Everything 1.5a uses about the
-  same for the same drives).
+- The index is about 65 bytes per file and folder in memory (11.6 million: about 750 MB; Everything 1.5a uses about
+  1 GB for the same drives): sizes and dates in 4 bytes, attributes in 1, each sort order in 3.
 - One thread changes the index; searches run in parallel on every core and never wait for a scan.
 - Changes are read from the drives' USN change journals (the unprivileged read any user may do) and the changed
-  folders listed again, in batches; drives without a journal (FAT, exFAT, network shares, folders you add) are
+  folders listed again, in batches; drives without a journal (FAT, exFAT, ReFS, network shares, folders you add) are
   watched with `ReadDirectoryChangesW`. A journal that was reset or overrun means that drive is read again.
 - Single instance; starting it again shows the window. Explorer restarts bring the tray icon back.
 

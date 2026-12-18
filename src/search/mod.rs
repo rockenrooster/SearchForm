@@ -100,12 +100,21 @@ pub enum Node {
 }
 
 impl Node {
-    pub fn and(mut items: Vec<Node>) -> Node {
-        items.retain(|n| *n != Node::All);
-        match items.len() {
+    /// Nested ANDs are joined into one, so that a term worked out among the others (`dupe:`) sees all of them, also
+    /// those of the filter button.
+    pub fn and(items: Vec<Node>) -> Node {
+        let mut all = Vec::with_capacity(items.len());
+        for n in items {
+            match n {
+                Node::All => {}
+                Node::And(v) => all.extend(v),
+                n => all.push(n),
+            }
+        }
+        match all.len() {
             0 => Node::All,
-            1 => items.pop().unwrap(),
-            _ => Node::And(items),
+            1 => all.pop().unwrap(),
+            _ => Node::And(all),
         }
     }
 
@@ -158,8 +167,9 @@ impl Parser<'_> {
         self.s.get(self.i).copied()
     }
 
+    /// (What ends a term in [`Parser::term`] must be skipped here, or the parser never gets past it.)
     fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        while self.peek().is_some_and(|b| b.is_ascii_whitespace()) {
             self.i += 1;
         }
     }
@@ -212,7 +222,12 @@ impl Parser<'_> {
             }
             alts.push(self.unary(mods)?);
         }
-        Ok(if alts.len() == 1 { alts.pop().unwrap() } else { Node::Or(alts) })
+        alts.retain(|a| *a != Node::All); // "jpg||png", "|jpg": an empty side adds nothing
+        Ok(match alts.len() {
+            0 => Node::All,
+            1 => alts.pop().unwrap(),
+            _ => Node::Or(alts),
+        })
     }
 
     fn unary(&mut self, mods: Mods) -> Result<Node, String> {
@@ -422,6 +437,17 @@ fn with_rest(n: Node, rest: &str, mods: Mods) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn odd_whitespace_and_empty_alternatives() {
+        let text = |s: &str| Node::Leaf(Leaf::Text(Text { text: s.into(), kind: TextKind::Contains, mods: Mods::default() }));
+        // A page break pasted from a document ends a term, as a space does (and the parser gets past it).
+        assert_eq!(parse("a\u{c}b \u{c}", Mods::default()).unwrap(), Node::And(vec![text("a"), text("b")]));
+        for q in ["jpg||png", "|jpg|png", "jpg|png|"] {
+            assert_eq!(parse(q, Mods::default()).unwrap(), Node::Or(vec![text("jpg"), text("png")]), "{q}");
+        }
+        assert_eq!(parse("| |", Mods::default()).unwrap(), Node::All);
+    }
 
     fn t(s: &str) -> Node {
         text_node(s.to_string(), Mods::default())

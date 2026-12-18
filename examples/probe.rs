@@ -2,6 +2,7 @@
 //!
 //!   cargo run --release --example probe -- walk D:\Data [threads]
 //!   cargo run --release --example probe -- search C:\ "query" "query" ...
+//!   cargo run --release --example probe -- measure index.db copy.db "query" "query@size" ...
 
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Instant;
@@ -216,6 +217,48 @@ fn main() {
             let t = Instant::now();
             let v = sort::ordered(&idx, &all, sort::SortKey::Name, false);
             eprintln!("all by name {:.2?} ({}): {} MB", t.elapsed(), v.len(), private_mb());
+        }
+        Some("measure") => {
+            // One saved index: load it, search, save it to args[2], load that and search again.
+            //   probe measure <index.db> <copy.db> "query" "query@size" "query@date" "query@path" ...
+            use searchform::index::store;
+            let t = Instant::now();
+            let idx = store::load(std::path::Path::new(&args[1])).unwrap();
+            eprintln!("load {:.2?}: {} entries ({} live), private {} MB", t.elapsed(), idx.len(), idx.live, private_mb());
+            let searches = |idx: &Index, label: &str| {
+                for spec in &args[3..] {
+                    let (q, key, desc) = match spec.rsplit_once('@') {
+                        Some((q, "size")) => (q, sort::SortKey::Size, true),
+                        Some((q, "date")) => (q, sort::SortKey::Mtime, true),
+                        Some((q, "path")) => (q, sort::SortKey::Path, false),
+                        _ => (spec.as_str(), sort::SortKey::Name, false),
+                    };
+                    let node = parse(q, Mods::default()).unwrap();
+                    let (mut times, mut n) = (Vec::new(), 0);
+                    for _ in 0..9 {
+                        let t = Instant::now();
+                        let hits = eval::run(idx, &node).unwrap();
+                        let ids = sort::ordered(idx, &hits, key, desc);
+                        times.push(t.elapsed());
+                        n = ids.len();
+                    }
+                    times.sort();
+                    eprintln!("{label} {spec:>26}: {n:>9}  median {:>9.2?}  best {:>9.2?}", times[4], times[0]);
+                }
+            };
+            searches(&idx, "loaded  ");
+            let out = std::path::Path::new(&args[2]);
+            let t = Instant::now();
+            store::save(&idx, out).unwrap();
+            eprintln!("save {:.2?}: {} bytes", t.elapsed(), std::fs::metadata(out).unwrap().len());
+            drop(idx);
+            let t = Instant::now();
+            let mut idx = store::load(out).unwrap();
+            eprintln!("reload {:.2?}: private {} MB", t.elapsed(), private_mb());
+            searches(&idx, "reloaded");
+            let t = Instant::now();
+            idx.push(0, b"new file", Meta::default());
+            eprintln!("first new file {:.2?}: private {} MB", t.elapsed(), private_mb());
         }
         Some("profile") => {
             // Where a search's time goes: evaluating the hits, then putting them in order.
