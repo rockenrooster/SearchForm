@@ -289,7 +289,9 @@ thread_local! {
     static OWN: RefCell<(u64, HashMap<u32, i32>, std::collections::HashSet<u32>)> = RefCell::new((0, HashMap::new(), Default::default()));
 }
 
-static LOADER: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(u64, u32, Vec<u16>)>>> = std::sync::OnceLock::new();
+/// For the icon thread: (epoch, entry id, NUL-terminated path).
+type IconJob = (u64, u32, Vec<u16>);
+static LOADER: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<IconJob>>> = std::sync::OnceLock::new();
 
 /// A file's own icon: from the cache, else None (its type's icon is drawn meanwhile) and it is loaded on a
 /// background thread, which posts `msg` to `hwnd` (wparam: entry id, lparam: epoch << 32 | icon index).
@@ -304,7 +306,7 @@ pub fn own_icon(hwnd: HWND, msg: u32, epoch: u64, id: u32, path: impl FnOnce() -
         }
         if c.2.insert(id) {
             let tx = LOADER.get_or_init(|| {
-                let (tx, rx) = std::sync::mpsc::channel::<(u64, u32, Vec<u16>)>();
+                let (tx, rx) = std::sync::mpsc::channel::<IconJob>();
                 let h = hwnd as usize;
                 std::thread::spawn(move || {
                     // SAFETY: COM for this thread (some icon handlers need it).
