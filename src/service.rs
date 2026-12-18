@@ -71,13 +71,13 @@ unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR)
     set_state(SERVICE_RUNNING);
     crate::priority::lower();
     win::log("service started");
-    serve_pipe();
+    serve_pipe(mft::PIPE);
     win::log("service stopped");
     set_state(SERVICE_STOPPED);
 }
 
 /// The pipe loop: one thread per client; each request is one volume.
-fn serve_pipe() {
+fn serve_pipe(pipe: &str) {
     // SYSTEM and administrators: everything; interactive users: read and write (connect and ask).
     let sddl = wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -87,7 +87,7 @@ fn serve_pipe() {
         return;
     }
     let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
-    let name = wide(mft::PIPE);
+    let name = wide(pipe);
     while !STOP.load(Ordering::Relaxed) {
         // SAFETY: a new pipe instance with our security attributes.
         let h = unsafe {
@@ -329,26 +329,40 @@ mod tests {
     /// that isn't a volume is refused, and a volume that can't be opened comes back as an error, not a hang.
     #[test]
     fn pipe_answers_requests() {
+        // A pipe of its own: an installed service listens on the real one.
+        let pipe = format!(r"\\.\pipe\SearchForm.MFT.test{}", std::process::id());
         STOP.store(false, Ordering::Relaxed);
-        let server = std::thread::spawn(serve_pipe);
+        let server = {
+            let pipe = pipe.clone();
+            std::thread::spawn(move || serve_pipe(&pipe))
+        };
         // A well-formed name of no volume: fails to open even for an administrator, so this never reads a drive.
         let nowhere = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\";
         let mut answer = None;
         for _ in 0..100 {
-            match mft::read_via_service(nowhere) {
-                Err(e) if e.raw_os_error() == Some(2) || e.raw_os_error() == Some(231) => {
-                    std::thread::sleep(std::time::Duration::from_millis(20)); // not listening yet, or busy
-                }
+            match mft::read_via_pipe(&pipe, nowhere) {
+                Err(e) if e.raw_os_error() == Some(2) => std::thread::sleep(std::time::Duration::from_millis(20)), // not listening yet
                 other => {
                     answer = Some(other);
                     break;
                 }
             }
         }
-        let refused = mft::read_via_service(r"C:\Windows");
+        // Several clients at once, as pool members are asked for: none may be turned away as busy.
+        let together: Vec<_> = (0..16)
+            .map(|_| {
+                let pipe = pipe.clone();
+                std::thread::spawn(move || mft::read_via_pipe(&pipe, nowhere))
+            })
+            .collect();
+        for t in together {
+            let Err(e) = t.join().unwrap() else { panic!("read a volume that doesn't exist") };
+            assert!(e.to_string().contains("SearchForm service"), "{e}");
+        }
+        let refused = mft::read_via_pipe(&pipe, r"C:\Windows");
         STOP.store(true, Ordering::Relaxed);
         // Wake the loop so it sees STOP.
-        let p = wide(mft::PIPE);
+        let p = wide(&pipe);
         unsafe {
             let h = CreateFileW(p.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
             if h != INVALID_HANDLE_VALUE {

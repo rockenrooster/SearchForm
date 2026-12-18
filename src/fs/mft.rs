@@ -809,15 +809,32 @@ pub fn serve(stream: &mut (impl io::Read + io::Write)) -> io::Result<()> {
 
 /// Asks the SearchForm service (if installed and running) to read a volume's MFT.
 pub fn read_via_service(volume: &str) -> io::Result<Scan> {
+    read_via_pipe(PIPE, volume)
+}
+
+/// `read_via_service` through the pipe `pipe` (tests run a server of their own).
+pub fn read_via_pipe(pipe: &str, volume: &str) -> io::Result<Scan> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
-    let p: Vec<u16> = PIPE.encode_utf16().chain([0]).collect();
-    // SAFETY: NUL-terminated pipe name; the handle goes to a File that closes it.
-    let h = unsafe { CreateFileW(p.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
-    if h == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
+    let p: Vec<u16> = pipe.encode_utf16().chain([0]).collect();
+    let mut tries = 0;
+    let h = loop {
+        // SAFETY: NUL-terminated pipe name; the handle goes to a File that closes it.
+        let h = unsafe { CreateFileW(p.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+        if h != INVALID_HANDLE_VALUE {
+            break h;
+        }
+        let e = io::Error::last_os_error();
+        // ERROR_PIPE_BUSY: other volumes' requests took the waiting instances; the service makes a new one for the
+        // next client at once, so wait for it (pool members are asked for together).
+        tries += 1;
+        if e.raw_os_error() != Some(231) || tries > 20 {
+            return Err(e);
+        }
+        // SAFETY: NUL-terminated pipe name.
+        unsafe { windows_sys::Win32::System::Pipes::WaitNamedPipeW(p.as_ptr(), 5000) };
+    };
     let mut pipe = unsafe { std::fs::File::from_raw_handle(h as _) };
     let mut req = Vec::new();
     req.extend_from_slice(WIRE_MAGIC);

@@ -40,8 +40,12 @@ pub fn exe_path() -> PathBuf {
     std::env::current_exe().unwrap_or_default()
 }
 
-/// Appends a line to `searchform.log` (kept under 512 KB). Never fails loudly.
+/// Appends a line to `searchform.log` (kept under 512 KB). Never fails loudly. Unit tests log nothing (they would
+/// write into the real log).
 pub fn log(msg: &str) {
+    if cfg!(test) {
+        return;
+    }
     let dir = data_dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("searchform.log");
@@ -49,12 +53,10 @@ pub fn log(msg: &str) {
         let _ = std::fs::rename(&path, dir.join("searchform.old.log"));
     }
     let t = local_now();
+    // One write per line, so lines from several threads don't interleave.
+    let line = format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} {msg}\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(
-            f,
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {msg}",
-            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
-        );
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
