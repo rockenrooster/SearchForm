@@ -115,6 +115,8 @@ fn serve_pipe(pipe: &str) {
         }
         let raw = h as usize;
         std::thread::spawn(move || {
+            // Very low I/O priority for the volume read.
+            win::background_thread();
             let h = raw as windows_sys::Win32::Foundation::HANDLE;
             // SAFETY: the File owns the pipe handle and closes it.
             let mut f = unsafe { std::fs::File::from_raw_handle(h as _) };

@@ -23,8 +23,10 @@ the window, tray, service and updater are the binary (`src/main.rs`).
 ## Rules
 
 - Light theme only (the owner asked for no other themes).
-- Background app rules from the DevFolder CLAUDE.md: idle/background priority in the tray (`priority.rs`), normal
-  while the window shows; anything opened for the user goes through `priority::normal_for`.
+- Background app rules from the DevFolder CLAUDE.md: idle CPU and very low memory priority in the tray, very low I/O
+  priority on the threads that read disks (`priority.rs`, `win::background_thread`), normal while the window shows;
+  anything opened for the user goes through `priority::normal_for`. Never `PROCESS_MODE_BACKGROUND_BEGIN` for the
+  process: it caps the working set at about 32 MB, and every search then pages the whole index back in.
 - D: and H: on the owner's PC are DrivePool pools (members have no drive letters). Test pool behaviour on them.
 - Never touch the owner's real settings or index in tests: run test instances with `SEARCHFORM_DATA` set to a scratch
   folder. The probe writes its index wherever it is told.

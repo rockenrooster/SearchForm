@@ -296,9 +296,15 @@ fn prefix_key(name: &[u8]) -> u64 {
 pub struct Ids {
     v: Arc<Vec<u32>>,
     rev: bool,
+    /// In index order, not sorted yet (see [`ordered_for_search`]).
+    unsorted: bool,
 }
 
 impl Ids {
+    pub fn unsorted(&self) -> bool {
+        self.unsorted
+    }
+
     pub fn len(&self) -> usize {
         self.v.len()
     }
@@ -354,24 +360,41 @@ fn par_filter(src: &[u32], keep: impl Fn(u32) -> bool + Sync) -> Vec<u32> {
 
 /// The hits in `key` order (`desc` reads it backwards).
 pub fn ordered(idx: &Index, hits: &Bits, key: SortKey, desc: bool) -> Ids {
+    order_hits(idx, hits, key, desc, usize::MAX)
+}
+
+/// [`ordered`] for a search. When a presorted order is missing or far behind (a drive was just indexed and its order
+/// is being built on two background threads) and over a million hits would have to be sorted here, they come in
+/// index order instead, marked unsorted: sorting millions on every search would starve that build. The window
+/// searches again until the order is in.
+pub fn ordered_for_search(idx: &Index, hits: &Bits, key: SortKey, desc: bool) -> Ids {
+    order_hits(idx, hits, key, desc, 1 << 20)
+}
+
+/// `ordered`, sorting at most `limit` hits here when `key` is presorted.
+fn order_hits(idx: &Index, hits: &Bits, key: SortKey, desc: bool, limit: usize) -> Ids {
     let n = idx.len();
     let k = hits.count();
+    let later = || Ids { v: Arc::new(hits.iter().map(|e| e as u32).collect()), rev: desc, unsorted: true };
     let v = match idx.sorts.get(key) {
         Some(order) if k > 4096 + n / 256 => {
             let upto = order.upto as usize;
             let clean = upto == n && !order.stale.any();
             if clean && k == order.ids.len() && k == idx.live {
                 // Everything there is (an empty search): the order itself.
-                return Ids { v: order.ids.clone(), rev: desc };
+                return Ids { v: order.ids.clone(), rev: desc, unsorted: false };
+            }
+            // New and stale hits: sorted here and merged in.
+            let mut extra: Vec<u32> = order.stale.iter().filter(|&e| hits.get(e)).map(|e| e as u32).collect();
+            extra.extend((upto..n).filter(|&e| hits.get(e)).map(|e| e as u32));
+            if extra.len() > limit {
+                return later();
             }
             let main = if clean {
                 par_filter(&order.ids, |e| hits.get(e as usize))
             } else {
                 par_filter(&order.ids, |e| hits.get(e as usize) && !order.stale.get(e as usize))
             };
-            // New and stale hits: sorted here and merged in.
-            let mut extra: Vec<u32> = order.stale.iter().filter(|&e| hits.get(e)).map(|e| e as u32).collect();
-            extra.extend((upto..n).filter(|&e| hits.get(e)).map(|e| e as u32));
             if extra.is_empty() {
                 main
             } else {
@@ -379,13 +402,14 @@ pub fn ordered(idx: &Index, hits: &Bits, key: SortKey, desc: bool) -> Ids {
                 merge(idx, key, &main, &extra)
             }
         }
+        None if k > limit && PRESORTED.contains(&key) => return later(),
         _ => {
             let mut ids: Vec<u32> = hits.iter().map(|e| e as u32).collect();
             sort_ids(idx, &mut ids, key);
             ids
         }
     };
-    Ids { v: Arc::new(v), rev: desc }
+    Ids { v: Arc::new(v), rev: desc, unsorted: false }
 }
 
 /// Merges the few new or changed hits `b` into the presorted hits `a` (both in `key` order): each of `b` finds its
@@ -457,6 +481,40 @@ mod tests {
         assert_eq!(x.path(by_path[1]), r"C:\Users");
         assert_eq!(x.path(by_path[2]), r"C:\Users\a.TXT");
         assert_eq!(x.path(by_path[3]), r"C:\Users\b.txt");
+    }
+
+    #[test]
+    fn searches_leave_huge_sorts_to_the_order_build() {
+        let mut x = Index::new();
+        let r = x.add_root("C:", meta_dir());
+        for i in 0..6000u64 {
+            x.push(r, format!("f{:05}.txt", (i * 7919) % 6000).as_bytes(), meta_file(i, i));
+        }
+        let all = Bits::ones(x.len());
+        let slow = |x: &Index, key| {
+            let mut v: Vec<u32> = Bits::ones(x.len()).iter().map(|e| e as u32).collect();
+            sort_ids(x, &mut v, key);
+            v
+        };
+        // No order yet: more hits than the limit come in index order, marked; fewer are sorted.
+        let later = order_hits(&x, &all, SortKey::Name, false, 100);
+        assert!(later.unsorted());
+        assert_eq!(later.to_vec(), (0..x.len() as u32).collect::<Vec<_>>());
+        let now = order_hits(&x, &all, SortKey::Name, false, 10_000);
+        assert!(!now.unsorted());
+        assert_eq!(now.to_vec(), slow(&x, SortKey::Name));
+        // Keys that are never presorted are always sorted here.
+        assert!(!order_hits(&x, &all, SortKey::Ext, false, 100).unsorted());
+        // An order with many new entries after it: the same.
+        x.sorts.install(build(&x, &PRESORTED));
+        for i in 0..200u64 {
+            x.push(r, format!("new{i}").as_bytes(), meta_file(i, i));
+        }
+        let all = Bits::ones(x.len());
+        assert!(order_hits(&x, &all, SortKey::Name, false, 100).unsorted());
+        let merged = order_hits(&x, &all, SortKey::Name, false, 1000);
+        assert!(!merged.unsorted());
+        assert_eq!(merged.to_vec(), slow(&x, SortKey::Name));
     }
 
     #[test]

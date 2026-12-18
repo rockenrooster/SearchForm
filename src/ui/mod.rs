@@ -229,6 +229,11 @@ impl App {
             Vec::new()
         };
         let n = r.ids.len();
+        // Not sorted yet (a drive was just indexed): look again in two seconds.
+        if r.ids.unsorted() && !self.refresh_armed {
+            self.refresh_armed = true;
+            unsafe { SetTimer(self.hwnd, TIMER_RESEARCH, 2000, None) };
+        }
         self.results = r;
         self.shown = Some(q);
         let flags = if same { LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL } else { 0 };
@@ -400,6 +405,9 @@ impl App {
         }
         let n = self.results.ids.len() as u64;
         let mut s = format!("{} {}", thousands(n), if n == 1 { "object" } else { "objects" });
+        if self.results.ids.unsorted() {
+            s.push_str("   ·   sorting…");
+        }
         if self.shown.is_some() {
             s.push_str(&format!("   ·   {:.1} ms", self.results.took.as_secs_f64() * 1000.0));
         }

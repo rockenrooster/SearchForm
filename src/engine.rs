@@ -237,7 +237,7 @@ impl Engine {
         let mut r = Results { epoch: idx.epoch, changes: idx.changes, ..Default::default() };
         match eval::run(&idx, &node) {
             Ok(hits) => {
-                r.ids = sort::ordered(&idx, &hits, q.sort, q.desc);
+                r.ids = sort::ordered_for_search(&idx, &hits, q.sort, q.desc);
                 node.highlights(&mut r.highlights);
             }
             Err(e) => r.error = Some(e),
