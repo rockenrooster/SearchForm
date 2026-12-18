@@ -7,10 +7,13 @@ the window, tray, service and updater are the binary (`src/main.rs`).
 
 - `src/index/`: the in-memory index (`mod.rs`: narrow columns read through `size()`/`attr()`, dates as seconds since
   1970 (`secs`/`filetime`), names buffer `\n`-separated WTF-8, append-only entries, folder sizes, `compact`),
-  presorted orders (3-byte ids) and their per-query merge and `fold` (`sort.rs`), `index.db` (`store.rs`: format 3,
-  reads 1 and 2 by converting; keep doing that for every released format).
+  presorted orders (3-byte ids) and their per-query merge and `fold` (`sort.rs`), `index.db` (`store.rs`: format 4;
+  it reads 1 to 3 too, keep doing that for every released format; before 4, every drive is read once more), letters
+  that count as others (`letters.rs`: `uber` finds `über`; the names with such letters are kept a second time, folded,
+  in `Index::plain`).
 - `src/search/`: the syntax (`mod.rs`), values of `size:`/`dm:` (`values.rs`), the SIMD needle (`simd.rs`), and
-  evaluation (`eval.rs`: compile, bulk scans, per-candidate filtering for AND).
+  evaluation (`eval.rs`: compile, bulk scans, per-candidate filtering for AND; a path is matched name by name
+  through the parent links, never built for all entries).
 - `src/fs/`: volumes and DrivePool pools (`volumes.rs`), folder listing and parallel walk and pool merge (`scan.rs`),
   the MFT reader plus the service's wire format (`mft.rs`), unprivileged USN journal reads (`journal.rs`),
   `ReadDirectoryChangesW` (`watch.rs`).
@@ -18,10 +21,17 @@ the window, tray, service and updater are the binary (`src/main.rs`).
   rescans, order folding, saves. One updater thread is the only writer.
 - `src/ui/`: the window (`mod.rs`), menu bar (`menu.rs`), list painting (`list.rs`), Explorer integration
   (`shell.rs`), Options (`options.rs`), tray (`tray.rs`), colours and fonts (`theme.rs`, light only).
-- `src/ipc.rs`: Everything's IPC server. `src/service.rs`: the fast indexing service. `src/update/`: SwitchForm's
-  signed updater. `installer/SearchForm.iss`, `build.ps1`, `release.ps1`, `.github/workflows/`.
+- `src/ipc.rs`: Everything's IPC server. `src/service.rs`: the fast indexing service (a volume's MFT, or one folder the
+  user can't open: `scan::list_dir` and `journal::folder_path` ask it when Windows denies access; the wire format is in
+  `mft.rs`, and older services refuse what they don't know). `src/update/`: SwitchForm's signed updater.
+  `installer/SearchForm.iss`, `build.ps1`, `release.ps1`, `.github/workflows/`.
 - `examples/probe.rs` (measure on this PC; `probe measure <copy of index.db> ...` compares two builds on one index),
-  `examples/bench.rs` (SearchForm vs Everything through IPC).
+  `examples/bench.rs` (SearchForm vs Everything through IPC), `examples/compare.rs` (380 searches on the same test
+  files in Everything and in the engine: run it after any change to `src/search`; what still differs is meant to:
+  empty alternatives, a stray `>`, accents in `dupe:`, a few kinds of files), `examples/soak.rs` (random changes,
+  kills and restarts, then the index against the disk: run it after any change to the engine or `src/fs`),
+  `examples/diff.rs` (what the running Everything has that the running SearchForm lacks; it found the protected
+  folders 0.1.0.2 didn't follow).
 
 ## Rules
 

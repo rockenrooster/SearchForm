@@ -276,12 +276,9 @@ fn path_order(idx: &Index) -> Vec<u32> {
     out
 }
 
-/// Extension (after the last dot), lowercase-compared; folders have none.
+/// Extension (after the last dot, so `.gitignore` is one), lowercase-compared; folders have none.
 pub fn ext_of(name: &[u8]) -> &[u8] {
-    match memchr::memrchr(b'.', name) {
-        Some(i) if i > 0 => &name[i + 1..],
-        _ => b"",
-    }
+    memchr::memrchr(b'.', name).map_or(b"", |i| &name[i + 1..])
 }
 
 /// `C:\a b` vs `C:\a\b`: comparing paths a component at a time is comparing bytes with `\` lowest.

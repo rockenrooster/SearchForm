@@ -7,10 +7,14 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo, GetFileInformationByHandleEx, OPEN_EXISTING, SYNCHRONIZE,
 };
 
 use crate::index::{ATTR_DIR, ATTR_REPARSE, Index, Meta, NONE, cmp_name, push_wtf8, wtf8_to_wide};
@@ -60,10 +64,18 @@ pub fn long_path(path: &[u8]) -> Vec<u16> {
     wtf8_to_wide(&p, true)
 }
 
-/// Lists one folder (`path` is WTF-8). `buf` is reused between calls.
+/// Lists one folder (`path` is WTF-8). `buf` is reused between calls. A folder this user may not open is listed by the
+/// SearchForm service, if that is installed.
 pub fn list_dir(path: &[u8], buf: &mut Vec<u64>) -> std::io::Result<Listing> {
+    open_dir(path).and_then(|h| entries(h, buf)).or_else(|e| match e.raw_os_error() {
+        Some(x) if x == ERROR_ACCESS_DENIED as i32 => super::mft::list_via_service(path).map_err(|_| e),
+        _ => Err(e),
+    })
+}
+
+fn open_dir(path: &[u8]) -> std::io::Result<HANDLE> {
     let wide = long_path(path);
-    // SAFETY: a NUL-terminated path; the handle is closed below.
+    // SAFETY: a NUL-terminated path.
     let h = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -75,9 +87,61 @@ pub fn list_dir(path: &[u8], buf: &mut Vec<u64>) -> std::io::Result<Listing> {
             std::ptr::null_mut(),
         )
     };
-    if h == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error());
+    if h == INVALID_HANDLE_VALUE { Err(std::io::Error::last_os_error()) } else { Ok(h) }
+}
+
+/// For the service: lists a folder by its path on a local volume (`\Users\x` on `C:` or `\\?\Volume{guid}\`). No link or
+/// junction on the way is followed: whoever asked could have pointed it at another computer.
+pub fn list_on_volume(volume: &str, folder: &str) -> std::io::Result<Listing> {
+    let root = open_dir(volume.as_bytes())?;
+    let name: Vec<u16> = folder.trim_matches('\\').encode_utf16().collect();
+    if name.is_empty() {
+        return entries(root, &mut Vec::new());
     }
+    if name.len() > 32_000 {
+        // SAFETY: opened above.
+        unsafe { CloseHandle(root) };
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let bytes = (name.len() * 2) as u16;
+    let name = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: name.as_ptr().cast_mut() };
+    let what = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: root,
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        SecurityDescriptor: std::ptr::null(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let mut h: HANDLE = std::ptr::null_mut();
+    // SAFETY: the name outlives the call; `h` is closed by `entries`.
+    let status = unsafe {
+        let mut done = std::mem::zeroed();
+        let status = NtCreateFile(
+            &mut h,
+            FILE_LIST_DIRECTORY | SYNCHRONIZE,
+            &what,
+            &mut done,
+            std::ptr::null(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT,
+            std::ptr::null(),
+            0,
+        );
+        CloseHandle(root);
+        status
+    };
+    if status < 0 {
+        // SAFETY: plain call.
+        return Err(std::io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32));
+    }
+    entries(h, &mut Vec::new())
+}
+
+/// What is in an open folder, which is then closed.
+fn entries(h: HANDLE, buf: &mut Vec<u64>) -> std::io::Result<Listing> {
     if buf.len() < 16 * 1024 {
         buf.resize(16 * 1024, 0); // 128 KB, 8-byte aligned
     }
@@ -132,7 +196,7 @@ pub fn list_dir(path: &[u8], buf: &mut Vec<u64>) -> std::io::Result<Listing> {
             off += info.NextEntryOffset as usize;
         }
     };
-    // SAFETY: opened above.
+    // SAFETY: the caller opened it, for this.
     unsafe { CloseHandle(h) };
     result.map(|()| out)
 }

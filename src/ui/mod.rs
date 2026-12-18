@@ -214,7 +214,7 @@ impl App {
         Query {
             text: text_of(self.edit),
             filter: FILTERS[s.filter.min(FILTERS.len() - 1)].1.to_string(),
-            mods: Mods { case: s.match_case, path: s.match_path, whole_word: s.whole_word, whole_name: false, regex: s.regex },
+            mods: Mods { case: s.match_case, path: s.match_path, whole_word: s.whole_word, whole_name: false, regex: s.regex, diacritics: s.match_diacritics },
             sort: s.sort,
             desc: s.sort_desc,
         }
@@ -952,6 +952,12 @@ fn run_menu(hwnd: HWND, id: u32) {
         REGEX => {
             with_app(|a| a.toggle(Button::Regex));
         }
+        DIACRITICS => {
+            with_app(|a| {
+                a.settings.match_diacritics = !a.settings.match_diacritics;
+                a.search();
+            });
+        }
         i if (FILTER..FILTER + FILTERS.len() as u32).contains(&i) => {
             with_app(|a| {
                 a.settings.filter = (i - FILTER) as usize;
@@ -1026,11 +1032,13 @@ fn help(hwnd: HWND) {
          <a|b> c\tgroups\n\
          \"a b\"\ta phrase with a space\n\
          *.mp3  a?c\twildcards (match the whole name)\n\
-         c:\\users\\ x\tmatch in the full path (any \\ does)\n\n\
-         case:  path:  ww:  wfn:  regex:  file:  folder:\n\
+         c:\\users\\ x\tmatch in the full path (any \\ does)\n\
+         c:\\work\\*.txt\tright in that folder (**.txt: anywhere below it)\n\n\
+         case:  path:  ww:  wfn:  diacritics:  regex:  file:  folder:\n\
          ext:jpg;png   size:>100mb   size:1mb..2mb   size:huge   (folders: total size)\n\
-         dm:today   dm:lastweek   dm:2024   dm:>2024-05-01   dc:thisyear\n\
+         dm:today   dm:last3days   dm:prevmonth   dm:2024   dm:>2024-05-01   dc:thisyear\n\
          attrib:H   parent:c:\\windows   len:>50   depth:2   empty:   root:\n\
+         child:*.mkv   childcount:>100   (folders with these right in them)\n\
          dupe:   sizedupe:   (duplicate names or sizes among the results)\n\
          startwith:abc   endwith:.log\n\
          audio:  video:  pic:  doc:  zip:  exe:\n\n\
@@ -1108,6 +1116,7 @@ fn pre_translate(msg: &MSG) -> bool {
             0x51 => Some(menu::EXIT),         // Q
             0x50 => Some(menu::OPTIONS),      // P
             0x44 => Some(menu::ADD_BOOKMARK), // D
+            0x4D => Some(menu::DIACRITICS),   // M
             0x70 => Some(menu::ABOUT),        // F1
             _ => None,
         };

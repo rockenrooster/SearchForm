@@ -27,6 +27,7 @@ pub const CASE: u32 = 1050;
 pub const WORD: u32 = 1051;
 pub const PATH: u32 = 1052;
 pub const REGEX: u32 = 1053;
+pub const DIACRITICS: u32 = 1054;
 pub const FILTER: u32 = 1060; // + index into FILTERS
 pub const CLEAR_HISTORY: u32 = 1070;
 pub const HISTORY: u32 = 1100; // + n
@@ -115,6 +116,7 @@ pub fn build() -> (HMENU, Dynamic) {
     item(search, CASE, "Match &Case\tCtrl+I");
     item(search, WORD, "Match &Whole Word\tCtrl+B");
     item(search, PATH, "Match &Path\tCtrl+U");
+    item(search, DIACRITICS, "Match &Diacritics\tCtrl+M");
     item(search, REGEX, "Enable &Regex\tCtrl+R");
     sep(search);
     for (i, (label, _)) in super::FILTERS.iter().enumerate() {
@@ -167,6 +169,7 @@ pub fn prepare(menu: HMENU, d: &Dynamic, s: &crate::config::Settings, update: Op
     check(CASE, s.match_case);
     check(WORD, s.whole_word);
     check(PATH, s.match_path);
+    check(DIACRITICS, s.match_diacritics);
     check(REGEX, s.regex);
     radio(FILTER, FILTER + super::FILTERS.len() as u32 - 1, FILTER + s.filter.min(super::FILTERS.len() - 1) as u32);
     if let Some(i) = SORTS.iter().position(|k| *k == s.sort) {

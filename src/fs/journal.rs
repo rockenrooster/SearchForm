@@ -3,14 +3,15 @@
 //! `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL` works for any user on a handle to the volume's root folder, but its
 //! records carry no names: only the changed file's ID, its folder's ID and why it changed. That is enough: each
 //! record marks its folder as changed, the folder's path comes from `OpenFileById`, and the folder is listed
-//! again. The journal outlives the program, so a start resumes where the index left off.
+//! again (a folder this user may not open by the SearchForm service, if that is installed). The journal outlives the
+//! program, so a start resumes where the index left off.
 
 use std::collections::HashMap;
 use std::io;
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_DESCRIPTOR, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType, FileNameInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
     OpenFileById,
 };
@@ -40,7 +41,7 @@ pub enum JournalError {
 }
 
 pub struct Journal {
-    volume: Vec<u16>,
+    volume: String,
     /// The volume's root folder; not open between reads once nothing changes (see [`Journal::release`]).
     root: HANDLE,
     pub id: u64,
@@ -67,11 +68,11 @@ pub struct Batch {
     pub next_usn: i64,
 }
 
-fn open_root(volume: &[u16]) -> io::Result<HANDLE> {
-    // SAFETY: a NUL-terminated path; the handle is closed by `release`.
+fn open_root(volume: &str) -> io::Result<HANDLE> {
+    // SAFETY: a NUL-terminated path; the caller closes the handle.
     let h = unsafe {
         CreateFileW(
-            volume.as_ptr(),
+            wide(volume).as_ptr(),
             FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
@@ -86,9 +87,8 @@ fn open_root(volume: &[u16]) -> io::Result<HANDLE> {
 impl Journal {
     /// Opens `volume` (`\\?\Volume{guid}\` or `C:\`).
     pub fn open(volume: &str) -> Result<Journal, JournalError> {
-        let volume = wide(volume);
-        let root = open_root(&volume).map_err(JournalError::Io)?;
-        let mut j = Journal { volume, root, id: 0, first_usn: 0, next_usn: 0, names: HashMap::new() };
+        let root = open_root(volume).map_err(JournalError::Io)?;
+        let mut j = Journal { volume: volume.to_string(), root, id: 0, first_usn: 0, next_usn: 0, names: HashMap::new() };
         j.query()?;
         Ok(j)
     }
@@ -225,7 +225,11 @@ impl Journal {
         if let Some(p) = self.names.get(&frn) {
             return p.clone();
         }
-        let p = self.resolve(frn);
+        let p = self.handle().and_then(|root| path_by_id(root, frn)).or_else(|e| match e.raw_os_error() {
+            Some(x) if x == ERROR_ACCESS_DENIED as i32 => super::mft::path_via_service(&self.volume, frn),
+            _ => Err(e),
+        });
+        let p = p.ok();
         if self.names.len() > 100_000 {
             self.names.clear();
         }
@@ -233,39 +237,50 @@ impl Journal {
         p
     }
 
-    fn resolve(&mut self, frn: u64) -> Option<String> {
-        let root = self.handle().ok()?;
-        let mut id: FILE_ID_DESCRIPTOR = unsafe { std::mem::zeroed() };
-        id.dwSize = std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32;
-        id.Type = FileIdType;
-        id.Anonymous.FileId = frn as i64;
-        // SAFETY: a valid descriptor; no access rights are needed to read the name.
-        let h = unsafe {
-            OpenFileById(
-                root,
-                &id,
-                0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                FILE_FLAG_BACKUP_SEMANTICS,
-            )
-        };
-        if h == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let mut buf = vec![0u32; 8 * 1024];
-        // SAFETY: FILE_NAME_INFO is a length followed by UTF-16; the buffer is large enough for any path.
-        let ok = unsafe { GetFileInformationByHandleEx(h, FileNameInfo, buf.as_mut_ptr().cast(), (buf.len() * 4) as u32) };
-        // SAFETY: opened above.
-        unsafe { CloseHandle(h) };
-        if ok == 0 {
-            return None;
-        }
-        let len = buf[0] as usize / 2;
-        // SAFETY: the name follows the 4-byte length, inside the buffer.
-        let w = unsafe { std::slice::from_raw_parts((buf.as_ptr() as *const u16).add(2), len.min(buf.len() * 2 - 2)) };
-        Some(String::from_utf16_lossy(w))
+}
+
+/// The path (from the volume's root) of the file or folder with this ID on the volume of `root`.
+fn path_by_id(root: HANDLE, frn: u64) -> io::Result<String> {
+    let mut id: FILE_ID_DESCRIPTOR = unsafe { std::mem::zeroed() };
+    id.dwSize = std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32;
+    id.Type = FileIdType;
+    id.Anonymous.FileId = frn as i64;
+    // SAFETY: a valid descriptor; hardly any access rights are needed to read the name.
+    let h = unsafe {
+        OpenFileById(
+            root,
+            &id,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
     }
+    let mut buf = vec![0u32; 8 * 1024];
+    // SAFETY: FILE_NAME_INFO is a length followed by UTF-16; the buffer is large enough for any path.
+    let ok = unsafe { GetFileInformationByHandleEx(h, FileNameInfo, buf.as_mut_ptr().cast(), (buf.len() * 4) as u32) };
+    let failed = io::Error::last_os_error();
+    // SAFETY: opened above.
+    unsafe { CloseHandle(h) };
+    if ok == 0 {
+        return Err(failed);
+    }
+    let len = buf[0] as usize / 2;
+    // SAFETY: the name follows the 4-byte length, inside the buffer.
+    let w = unsafe { std::slice::from_raw_parts((buf.as_ptr() as *const u16).add(2), len.min(buf.len() * 2 - 2)) };
+    Ok(String::from_utf16_lossy(w))
+}
+
+/// For the service: [`path_by_id`] on the volume `C:` or `\\?\Volume{guid}\`.
+pub fn path_on_volume(volume: &str, frn: u64) -> io::Result<String> {
+    let root = open_root(&format!("{}\\", volume.trim_end_matches('\\')))?;
+    let path = path_by_id(root, frn);
+    // SAFETY: opened above.
+    unsafe { CloseHandle(root) };
+    path
 }
 
 #[cfg(test)]

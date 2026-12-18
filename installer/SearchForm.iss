@@ -115,6 +115,25 @@ begin
   Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\SearchFormService');
 end;
 
+// Before any file is replaced: a running SearchForm is asked to exit (--quit waits until it has). One that is exiting
+// already, as it does when it installs an update (and saves its index first, which the versions before 0.1.0.2 did
+// only after they had started Setup), is waited for: Setup would give up on the exe in use within seconds, and leave
+// SearchForm closed.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code, Waited: Integer;
+begin
+  Result := '';
+  if FileExists(ExpandConstant('{app}\{#ExeName}')) then
+    Exec(ExpandConstant('{app}\{#ExeName}'), '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Waited := 0;
+  while CheckForMutexes('Local\SearchForm.Instance') and (Waited < 180000) do
+  begin
+    Sleep(200);
+    Waited := Waited + 200;
+  end;
+end;
+
 // Settings (%APPDATA%\SearchForm) stay; only the start-up entry, which points at the removed exe, goes.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var

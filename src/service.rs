@@ -1,13 +1,14 @@
 //! The SearchForm service: reads volumes' MFTs for SearchForm when it runs without administrator rights (as
 //! Everything's service does), so a first index takes seconds instead of minutes and also sees the folders a
-//! standard user can't list.
+//! standard user can't list. It lists those again one by one when something in them changes.
 //!
 //! - `SearchForm.exe --install-service` (elevated): copies the exe to `%ProgramFiles%\SearchForm` (a folder only
 //!   administrators can change, since the service runs as LocalSystem), registers and starts the service.
 //! - `SearchForm.exe --uninstall-service` (elevated): stops and removes it.
 //! - `SearchFormService.exe --service`: the service itself (started by Windows). It answers on a local pipe that
-//!   only interactive users and the system may open, and reads nothing but whole volumes it is asked about by
-//!   their `\\?\Volume{guid}\` or drive-letter name. It runs at the lowest CPU and I/O priority.
+//!   only interactive users and the system may open, and tells nothing but names, sizes, dates and attributes: of a
+//!   whole volume, asked for by its `\\?\Volume{guid}\` or drive-letter name, or of one folder on it. It runs at the
+//!   lowest CPU and I/O priority.
 
 use std::os::windows::io::FromRawHandle;
 use std::sync::Mutex;
@@ -107,7 +108,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR)
     set_state(SERVICE_STOPPED);
 }
 
-/// The pipe loop: one thread per client; each request is one volume.
+/// The pipe loop: one thread per client; each request is one volume, or one folder on it.
 fn serve_pipe(pipe: &str) {
     // SYSTEM, administrators and the pipe's owner: everything; interactive users: connect, ask and read the answer, but not add
     // instances of the pipe (GRGW would: the right to write includes it) that could answer in the service's place.
@@ -434,6 +435,24 @@ mod tests {
             assert!(e.to_string().contains("SearchForm service"), "{e}");
         }
         let refused = mft::read_via_pipe(&pipe, r"C:\Windows");
+        // One folder on a volume: the same as listing it, but through no junction.
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("sf-service-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("in").join("caf\u{e9}")).unwrap();
+        std::fs::write(dir.join("in").join("a.txt"), b"12345").unwrap();
+        let linked = std::process::Command::new("cmd").args(["/c", "mklink", "/j"]).args([dir.join("link"), dir.join("in")]).output().unwrap().status.success();
+        let path = dir.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+        let ask = |folder: &str| mft::read_via_pipe(&pipe, &format!("{}|{folder}", &path[..2]));
+        let listed = |folder: &str| -> Vec<(String, u64)> {
+            let mut v: Vec<_> = ask(folder).unwrap().entries_named().map(|(n, e)| (String::from_utf8_lossy(n).into_owned(), e.meta.size)).collect();
+            v.sort();
+            v
+        };
+        let folder = listed(&format!(r"{}\in", &path[2..]));
+        let top = listed(&path[2..]).into_iter().map(|x| x.0).collect::<Vec<_>>();
+        let through_link = ask(&format!(r"{}\link", &path[2..])).map(|_| ());
+        let missing = ask(&format!(r"{}\none", &path[2..])).map(|_| ());
+        let odd = ["#xyz", "#0", r"\..\..", "|", "\u{0}"].map(|f| ask(f).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
         STOP.store(true, Ordering::Relaxed);
         wake(&pipe); // so the loop sees STOP
         server.join().unwrap();
@@ -441,5 +460,10 @@ mod tests {
         assert!(err.to_string().contains("SearchForm service"), "{err}");
         let Err(err) = refused else { panic!("read a folder as a volume") };
         assert!(err.to_string().contains("not a volume"), "{err}");
+        assert_eq!(folder, [("a.txt".to_string(), 5), ("caf\u{e9}".to_string(), 0)]);
+        assert_eq!(top, if linked { vec!["in", "link"] } else { vec!["in"] });
+        assert!(through_link.is_err(), "a junction is followed");
+        assert!(missing.is_err());
+        assert_eq!(odd, [true; 5]);
     }
 }

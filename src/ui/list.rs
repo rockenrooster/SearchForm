@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
 
 use super::shell;
 use super::theme::{Metrics, Style, Theme, style_control};
-use searchform::index::{Index, filetime};
+use searchform::index::{Index, filetime, letters};
 use searchform::index::sort::{self, SortKey};
 use searchform::search::Text;
 use searchform::win::{format_filetime, format_size};
@@ -212,18 +212,34 @@ fn fill(hdc: HDC, r: &RECT, color: u32) {
     }
 }
 
-/// Which UTF-16 units of `text` are part of a match of one of `needles` (ASCII case-insensitive).
-fn matched(text: &[u16], needles: &[Vec<u16>]) -> Vec<bool> {
-    let mut m = vec![false; text.len()];
-    let fold = |c: u16| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c };
-    for n in needles {
-        if n.is_empty() || n.len() > text.len() {
-            continue;
+/// The characters `text` is matched by (small letters, those that count as others as these), and for each which unit
+/// of `text` it comes from.
+fn folded(text: &[u16]) -> (Vec<char>, Vec<usize>) {
+    let mut out = (Vec::with_capacity(text.len()), Vec::with_capacity(text.len()));
+    for (i, &u) in text.iter().enumerate() {
+        // (Half of a surrogate pair is kept apart from every other one.)
+        let own = char::from_u32(u as u32).or(char::from_u32(0xF_0000 | u as u32)).unwrap_or_default();
+        let same = letters::same(u as u32).map_or_else(|| own.to_string(), str::to_string);
+        for c in same.chars().flat_map(char::to_lowercase) {
+            out.0.push(c);
+            out.1.push(i);
         }
+    }
+    out
+}
+
+/// Which UTF-16 units of `text` are part of a match of one of `needles`.
+fn matched(text: &[u16], needles: &[Vec<char>]) -> Vec<bool> {
+    let mut m = vec![false; text.len()];
+    if needles.is_empty() {
+        return m;
+    }
+    let (chars, from) = folded(text);
+    for n in needles {
         let mut i = 0;
-        while i + n.len() <= text.len() {
-            if (0..n.len()).all(|k| fold(text[i + k]) == n[k]) {
-                m[i..i + n.len()].iter_mut().for_each(|x| *x = true);
+        while i + n.len() <= chars.len() {
+            if chars[i..i + n.len()] == n[..] {
+                from[i..i + n.len()].iter().for_each(|&u| m[u] = true);
                 i += n.len();
             } else {
                 i += 1;
@@ -234,7 +250,7 @@ fn matched(text: &[u16], needles: &[Vec<u16>]) -> Vec<bool> {
 }
 
 /// The literal pieces of the search to show in bold: per term, the text between wildcards.
-fn needles(highlights: &[Text], path: bool) -> Vec<Vec<u16>> {
+fn needles(highlights: &[Text], path: bool) -> Vec<Vec<char>> {
     let mut out = Vec::new();
     for t in highlights {
         if t.on_path() != path && !(path && t.text.contains('\\')) {
@@ -242,9 +258,9 @@ fn needles(highlights: &[Text], path: bool) -> Vec<Vec<u16>> {
         }
         let parts: Vec<&str> = if path { vec![t.text.as_str()] } else { t.text.split(['*', '?', '\\']).collect() };
         for part in parts {
-            let part = part.trim_matches('\\');
+            let part = folded(&part.trim_matches('\\').encode_utf16().collect::<Vec<_>>()).0;
             if !part.is_empty() {
-                out.push(part.encode_utf16().map(|c| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c }).collect());
+                out.push(part);
             }
         }
     }
@@ -380,10 +396,15 @@ mod tests {
 
     #[test]
     fn match_runs() {
-        let text: Vec<u16> = "Notepad.EXE".encode_utf16().collect();
-        let hits = matched(&text, &[vec![b'p' as u16, b'a' as u16], ".exe".encode_utf16().collect()]);
-        let s: String = hits.iter().map(|&h| if h { '^' } else { ' ' }).collect();
-        assert_eq!(s, "    ^^ ^^^^");
+        let marks = |text: &str, search: &str| -> String {
+            let node = searchform::search::parse(search, Default::default()).unwrap();
+            let mut terms = Vec::new();
+            node.highlights(&mut terms);
+            matched(&text.encode_utf16().collect::<Vec<_>>(), &needles(&terms, false)).iter().map(|&h| if h { '^' } else { ' ' }).collect()
+        };
+        assert_eq!(marks("Notepad.EXE", "pa .exe"), "    ^^ ^^^^");
+        assert_eq!(marks("\u{dc}ber die Stra\u{df}e", "uber strasse"), "^^^^     ^^^^^^");
+        assert_eq!(marks("caf\u{e9}s", "\u{c9}*"), "   ^ ");
         assert_eq!(attr_letters(0x10 | 0x2 | 0x4), "HSD");
         assert_eq!(Col::parse("dc"), Some(Col::Ctime));
     }

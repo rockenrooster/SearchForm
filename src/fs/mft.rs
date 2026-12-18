@@ -137,6 +137,11 @@ pub struct Scan {
 }
 
 impl Scan {
+    /// Every entry with its name.
+    pub fn entries_named(&self) -> impl Iterator<Item = (&[u8], &Entry)> {
+        self.entries.iter().map(|e| (self.name(e), e))
+    }
+
     pub fn name(&self, e: &Entry) -> &[u8] {
         &self.names[e.name_start as usize..(e.name_start + e.name_len) as usize]
     }
@@ -790,23 +795,39 @@ pub fn valid_volume(v: &str) -> bool {
     g.len() == 36 && g.bytes().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() })
 }
 
-/// The service's side of one request: `magic, version, volume` in, `0 + scan` or `1 + message` out.
+/// One folder, for a user who may not open it: what is in it (`\Users\x`), or the path of the one with an ID (`#` and the
+/// ID in hexadecimal), as a scan with these entries or just a name. It tells no more than the volume's MFT does.
+fn folder(volume: &str, what: &str) -> io::Result<Scan> {
+    if let Some(id) = what.strip_prefix('#') {
+        let id = u64::from_str_radix(id, 16).map_err(|_| bad("bad folder ID"))?;
+        return Ok(Scan { names: super::journal::path_on_volume(volume, id)?.into_bytes(), ..Default::default() });
+    }
+    let l = super::scan::list_on_volume(volume, what)?;
+    let entry = |it: &Item| Entry { record: 0, parent: 0, parent_seq: it.link as u16, name_start: it.name_start, name_len: it.name_len, meta: it.meta };
+    Ok(Scan { entries: l.items.iter().map(entry).collect(), names: l.names, ..Default::default() })
+}
+
+/// The service's side of one request: `magic, version, volume` in (or `volume|folder`, see [`folder`], which services
+/// before 0.1.0.3 refuse), `0 + scan` or `1 + message` out.
 pub fn serve(stream: &mut (impl io::Read + io::Write)) -> io::Result<()> {
     let magic: [u8; 8] = get(stream)?;
     let version = u32::from_le_bytes(get(stream)?);
     let len = u32::from_le_bytes(get(stream)?) as usize;
-    if &magic != WIRE_MAGIC || len > 200 {
+    if &magic != WIRE_MAGIC || len > 1 << 17 {
         return Err(bad("not a SearchForm request"));
     }
     let mut v = vec![0u8; len];
     io::Read::read_exact(stream, &mut v)?;
-    let volume = String::from_utf8(v).map_err(|_| bad("bad volume name"))?;
+    let request = String::from_utf8(v).map_err(|_| bad("bad volume name"))?;
+    let (volume, part) = request.split_once('|').map_or((&request[..], None), |(v, f)| (v, Some(f)));
     let result = if version != WIRE_VERSION {
         Err(format!("service speaks version {WIRE_VERSION}, not {version}"))
-    } else if !valid_volume(&volume) {
+    } else if !valid_volume(volume) {
         Err("not a volume".to_string())
+    } else if let Some(part) = part {
+        folder(volume, part).map_err(|e| e.to_string())
     } else {
-        VolumeDevice::open(&volume).and_then(|d| read(&d, &|_| {})).map_err(|e| e.to_string())
+        VolumeDevice::open(volume).and_then(|d| read(&d, &|_| {})).map_err(|e| e.to_string())
     };
     let mut w = io::BufWriter::with_capacity(1 << 20, stream);
     match result {
@@ -826,6 +847,25 @@ pub fn serve(stream: &mut (impl io::Read + io::Write)) -> io::Result<()> {
 /// Asks the SearchForm service (if installed and running) to read a volume's MFT.
 pub fn read_via_service(volume: &str) -> io::Result<Scan> {
     read_via_pipe(PIPE, volume)
+}
+
+/// Asks the service for what is in a folder this user may not open.
+pub fn list_via_service(path: &[u8]) -> io::Result<Listing> {
+    let path = std::str::from_utf8(path).map_err(|_| io::ErrorKind::InvalidInput)?;
+    // `C:\x`, `\\?\Volume{guid}\x`; a network folder is no volume here.
+    let (volume, folder) = path.split_at_checked(if path.starts_with(r"\\?\Volume{") { 49 } else { 2 }).ok_or(io::ErrorKind::InvalidInput)?;
+    if !valid_volume(volume) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let s = read_via_pipe(PIPE, &format!("{volume}|{folder}"))?;
+    let item = |e: &Entry| Item { name_start: e.name_start, name_len: e.name_len, meta: e.meta, child: NONE, link: e.parent_seq != 0 };
+    Ok(Listing { items: s.entries.iter().map(item).collect(), names: s.names })
+}
+
+/// Asks the service where on `volume` the folder with this ID is, which this user may not open.
+pub fn path_via_service(volume: &str, id: u64) -> io::Result<String> {
+    let s = read_via_pipe(PIPE, &format!("{volume}|#{id:x}"))?;
+    String::from_utf8(s.names).map_err(|_| bad("bad path"))
 }
 
 /// `read_via_service` through the pipe `pipe` (tests run a server of their own).

@@ -54,25 +54,28 @@ Needs Windows 10 (version 1809) or later, 64-bit.
 |---|---|
 | `report 2024` | names with both `report` and `2024` |
 | `jpg\|png` | either; `\|` binds tighter than a space: `photo jpg\|png` is photo AND (jpg OR png) |
-| `!tmp`, `NOT tmp` | names without `tmp` |
+| `!tmp` | names without `tmp` |
 | `<a\|b> c` | groups |
 | `"my file"` | a phrase with a space |
+| `uber` | `uber`, `Über`, `über`: in either case, with or without accents |
 | `*.mp3`, `IMG_????.jpg` | wildcards; a term with a wildcard matches the whole name |
 | `c:\users\ *.lnk` | a term with `\` matches the full path: shortcuts anywhere under `C:\Users` |
-| `ext:jpg;png` | by extension |
+| `c:\work\*.txt`, `src*\**.rs` | in paths, `*` stays within one folder's name and `**` spans folders |
+| `ext:jpg;png` | by extension (`ext:` alone: none) |
 | `size:>1gb`, `size:1mb..10mb`, `size:huge` | by size, folders by their total size (`empty`, `tiny`, `small`, `medium`, `large`, `huge`, `gigantic`) |
-| `dm:today`, `dm:lastweek`, `dm:2024-05`, `dm:last3days`, `dc:>2024-01-01` | by date modified / created |
+| `dm:today`, `dm:last3days`, `dm:prevweek`, `dm:2024-05`, `dc:>2024-01-01` | by date modified / created (`last` counts back from now, `prev` `this` `next` are calendar days, weeks, months, years) |
 | `attrib:H`, `attrib:!R` | by attributes (R H S D A C E ...) |
 | `parent:c:\windows` | directly in that folder |
 | `startwith:read`, `endwith:.log`, `wfn:desktop.ini` | name starts with, ends with, is |
-| `len:>100`, `depth:2`, `empty:`, `root:` | name length, folder depth, empty folders, drives |
+| `len:>100`, `path:len:>259`, `depth:2`, `empty:`, `root:` | name length, path length, folder depth, empty folders, drives |
+| `child:*.mkv`, `childcount:>100` | folders by what is right in them (also `childfilecount:`, `childfoldercount:`) |
 | `dupe:`, `sizedupe:` | entries whose name (or size) another result shares: `ext:mp3 dupe:` finds duplicated songs |
 | `file:`, `folder:` | files only, folders only |
 | `audio:`, `video:`, `pic:`, `doc:`, `zip:`, `exe:` | kinds of files (also the filter button) |
-| `case:`, `path:`, `ww:`, `regex:` | match case, full path, whole words, regular expression for one term (also `case:<a\|b>`) |
+| `case:`, `path:`, `ww:`, `diacritics:`, `regex:` | match case, full path, whole words, accents, regular expression for one term (also `case:<a\|b>`) |
 
 The toggles next to the search box (and *Search* menu) set Match case (Ctrl+I), Whole word (Ctrl+B), Match path
-(Ctrl+U) and Regex (Ctrl+R) for the whole search.
+(Ctrl+U) and Regex (Ctrl+R) for the whole search; *Search* also has Match diacritics (Ctrl+M).
 
 | Key | |
 |---|---|
@@ -169,9 +172,10 @@ little changed, up to about 30 ms while a drive keeps changing). Run it yourself
 
 Reading a drive's master file table needs a handle to the volume, which only administrators get. Like Everything,
 SearchForm can install a small service (the same exe, copied to `%ProgramFiles%\SearchForm`, where only
-administrators can change it, since it runs as LocalSystem). It reads one whole volume's MFT when SearchForm asks,
-over a local pipe that only interactive users can open, and nothing else. Install or remove it in *Tools > Options*.
-It runs at the lowest priority and does nothing between requests.
+administrators can change it, since it runs as LocalSystem). When SearchForm asks, over a local pipe that only
+interactive users can open, it tells the names, sizes, dates and attributes of what is on a volume (from its MFT) or in
+one folder you can't open yourself, so that changes there show too, and nothing else. Install or remove it in
+*Tools > Options*. It runs at the lowest priority and does nothing between requests.
 
 Without it SearchForm lists folders: slower the first time, and folders a standard user can't open (other users'
 profiles, `WindowsApps`) aren't indexed.

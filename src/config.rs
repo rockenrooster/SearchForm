@@ -23,6 +23,7 @@ pub struct Settings {
     pub match_case: bool,
     pub match_path: bool,
     pub whole_word: bool,
+    pub match_diacritics: bool,
     pub regex: bool,
     pub sort: SortKey,
     pub sort_desc: bool,
@@ -49,6 +50,7 @@ impl Default for Settings {
             match_case: false,
             match_path: false,
             whole_word: false,
+            match_diacritics: false,
             regex: false,
             sort: SortKey::Name,
             sort_desc: false,
@@ -128,6 +130,7 @@ impl Settings {
                 "match_case" => s.match_case = flag(v),
                 "match_path" => s.match_path = flag(v),
                 "whole_word" => s.whole_word = flag(v),
+                "match_diacritics" => s.match_diacritics = flag(v),
                 "regex" => s.regex = flag(v),
                 "sort" => s.sort = SortKey::parse(v).unwrap_or(SortKey::Name),
                 "sort_desc" => s.sort_desc = flag(v),
@@ -182,6 +185,7 @@ impl Settings {
         put("match_case", b(self.match_case).into());
         put("match_path", b(self.match_path).into());
         put("whole_word", b(self.whole_word).into());
+        put("match_diacritics", b(self.match_diacritics).into());
         put("regex", b(self.regex).into());
         put("sort", self.sort.label().into());
         put("sort_desc", b(self.sort_desc).into());
@@ -223,6 +227,7 @@ mod tests {
             hotkey: (3, 0x20),
             sort: SortKey::Mtime,
             sort_desc: true,
+            match_diacritics: true,
             columns: vec![(Col::Name, 100), (Col::Size, 80), (Col::Attr, 70), (Col::Ctime, 120)],
             window: Some((10, 20, 900, 600, false)),
             history: vec!["foo bar".into(), "ext:jpg".into()],

@@ -6,11 +6,14 @@
 //! - Entries are only appended. A new or renamed file is a new entry and a deleted one is cleared from `alive`,
 //!   so name offsets grow with the id and a parent's id is always lower than its children's.
 //! - Folders carry the total size of everything below them (folder sizes, kept as files change).
+//! - Names with letters that count as others in a search (`über` for `uber`) are kept a second time, the way they are
+//!   searched for ([`letters`]).
 //! - Columns are as narrow as the values allow, for memory and scan speed: sizes in 4 bytes (the few from 4 GiB up
 //!   in a map), dates in 4 (seconds since 1970), attributes in 1 (their few distinct sets in a table).
 //! - `compact` (before saving) drops dead entries and lays the rest out in path order again.
 
 pub mod bits;
+pub mod letters;
 pub mod sort;
 pub mod store;
 
@@ -92,6 +95,7 @@ pub struct Root {
 pub struct Index {
     pub names: Vec<u8>,
     pub name_off: Vec<u32>,
+    pub plain: letters::Plain,
     pub parent: Vec<u32>,
     pub first_child: Vec<u32>,
     pub next_sibling: Vec<u32>,
@@ -242,6 +246,7 @@ impl Index {
         self.name_off.push(self.names.len() as u32);
         self.names.extend_from_slice(name);
         self.names.push(b'\n');
+        self.plain.push(e, name);
         self.parent.push(parent);
         self.first_child.push(NONE);
         self.next_sibling.push(NONE);
@@ -431,6 +436,7 @@ impl Index {
         }
         self.names.extend_from_slice(&part.names[1..]);
         self.name_off.extend(part.name_off.iter().map(|&o| o + shift));
+        self.plain.append(&part.plain, base);
         let id = |e: &u32| if *e == NONE { NONE } else { *e + base };
         self.parent.extend(part.parent.iter().map(id));
         self.first_child.extend(part.first_child.iter().map(id));
@@ -525,15 +531,16 @@ impl Index {
         }
     }
 
-    /// Number of folders above `e` (0 for a root).
-    pub fn depth(&self, e: u32) -> u32 {
-        let mut d = 0;
-        let mut x = self.parent[e as usize];
-        while x != NONE {
+    /// Number of folders above `e` in the index (0 for a root), and its root's entry.
+    pub fn depth(&self, e: u32) -> (u32, u32) {
+        let (mut d, mut x) = (0, e);
+        loop {
+            match self.parent[x as usize] {
+                NONE => return (d, x),
+                p => x = p,
+            }
             d += 1;
-            x = self.parent[x as usize];
         }
-        d
     }
 
     /// The root whose entry is `e`'s top ancestor.
@@ -590,12 +597,14 @@ impl Index {
     /// new: results from before are void (another `epoch`). It carries over each sort order that is clean.
     pub fn compacted(&self) -> Index {
         let mut out = Index::new();
-        out.names.reserve(self.names.len() + name_room(self.names.len()));
+        // Room for what is kept, not for all there is: after a drive was read again, half of it is the old copy.
+        let names: usize = self.alive.iter().map(|e| self.off(e + 1) - self.off(e)).sum();
+        out.names.reserve_exact(names + name_room(names));
         let n = self.live + room(self.live);
         for v in [&mut out.name_off, &mut out.parent, &mut out.first_child, &mut out.next_sibling, &mut out.sizes, &mut out.mtime, &mut out.ctime] {
-            v.reserve(n);
+            v.reserve_exact(n);
         }
-        out.attr_ix.reserve(n);
+        out.attr_ix.reserve_exact(n);
         let mut roots: Vec<Root> = self.roots.iter().filter(|r| self.alive.get(r.entry as usize)).cloned().collect();
         // In path order like everything below them: the copy's Path order is its ids (`Sorts::path_ordered`).
         roots.sort_by(|a, b| cmp_name(self.name(a.entry), self.name(b.entry)));
@@ -710,29 +719,24 @@ pub fn push_wtf8(out: &mut Vec<u8>, wide: &[u16]) {
     }
 }
 
+/// The first character of WTF-8 text (which isn't empty), and its length in bytes.
+pub fn decode(b: &[u8]) -> (u32, usize) {
+    let low = |i: usize| b[i] as u32 & 0x3F;
+    match b[0] as u32 {
+        c @ 0..0x80 => (c, 1),
+        c if c >> 5 == 0b110 && b.len() > 1 => ((c & 0x1F) << 6 | low(1), 2),
+        c if c >> 4 == 0b1110 && b.len() > 2 => ((c & 0x0F) << 12 | low(1) << 6 | low(2), 3),
+        c if c >> 3 == 0b11110 && b.len() > 3 => ((c & 0x07) << 18 | low(1) << 12 | low(2) << 6 | low(3), 4),
+        _ => (0xFFFD, 1),
+    }
+}
+
 /// WTF-8 to UTF-16 (inverse of [`push_wtf8`]); with `nul`, NUL-terminated.
 pub fn wtf8_to_wide(bytes: &[u8], nul: bool) -> Vec<u16> {
     let mut out = Vec::with_capacity(bytes.len() + 1);
     let mut i = 0;
     while i < bytes.len() {
-        let b = bytes[i] as u32;
-        let (cp, n) = if b < 0x80 {
-            (b, 1)
-        } else if b >> 5 == 0b110 && i + 1 < bytes.len() {
-            (((b & 0x1F) << 6) | (bytes[i + 1] as u32 & 0x3F), 2)
-        } else if b >> 4 == 0b1110 && i + 2 < bytes.len() {
-            (((b & 0x0F) << 12) | ((bytes[i + 1] as u32 & 0x3F) << 6) | (bytes[i + 2] as u32 & 0x3F), 3)
-        } else if b >> 3 == 0b11110 && i + 3 < bytes.len() {
-            (
-                ((b & 0x07) << 18)
-                    | ((bytes[i + 1] as u32 & 0x3F) << 12)
-                    | ((bytes[i + 2] as u32 & 0x3F) << 6)
-                    | (bytes[i + 3] as u32 & 0x3F),
-                4,
-            )
-        } else {
-            (0xFFFD, 1)
-        };
+        let (cp, n) = decode(&bytes[i..]);
         i += n;
         if cp >= 0x10000 {
             let c = cp - 0x10000;
@@ -884,8 +888,12 @@ pub(crate) mod tests {
         part.push(e, b"new.txt", meta_file(1, 1));
         x.append(part);
         assert!(x.lookup(r"H:\Photos").is_none());
-        // C: and D: were added first, then H: twice: a compacted index has the roots in path order.
+        // C: and D: were added first, then H: twice: a compacted index has the roots in path order, and no room for
+        // what it dropped.
+        let dropped = x.push(0, &vec![b'x'; 10 << 20], meta_file(1, 1));
+        x.kill(dropped);
         x.compact();
+        assert!(x.names.capacity() < 1 << 20, "{}", x.names.capacity());
         let order: Vec<&str> = x.roots.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(order, ["C:", "D:", "H:"]);
         let paths: Vec<String> = (0..x.len() as u32).map(|e| x.path(e)).collect();

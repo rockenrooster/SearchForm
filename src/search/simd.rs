@@ -16,6 +16,19 @@ pub struct Needle {
     /// The two probe positions (rarest bytes first and second).
     p1: usize,
     p2: usize,
+    /// A match must not go on from a letter or digit before it / into one after it.
+    words: (bool, bool),
+}
+
+/// Does `hay` hold a letter or digit that ends just before `at`?
+fn letter_before(hay: &[u8], at: usize) -> bool {
+    let start = (at.saturating_sub(4)..at).rev().find(|&i| hay[i] & 0xC0 != 0x80);
+    start.is_some_and(|i| is_letter(&hay[i..at]))
+}
+
+/// Does `hay` (not empty) start with a letter or digit?
+fn is_letter(hay: &[u8]) -> bool {
+    char::from_u32(crate::index::decode(hay).0).is_some_and(char::is_alphanumeric)
 }
 
 /// Rough frequency of each byte in file names: lower means rarer. Letters count without case.
@@ -45,7 +58,12 @@ impl Needle {
             .min_by_key(|&i| (rank(i), usize::MAX - i.abs_diff(p1)))
             .unwrap_or(p1);
         let (p1, p2) = (p1.min(p2), p1.max(p2));
-        Needle { bytes, masks, p1, p2 }
+        Needle { bytes, masks, p1, p2, words: (false, false) }
+    }
+
+    /// The same, matching only where a word starts and / or ends.
+    pub fn at_words(self, start: bool, end: bool) -> Needle {
+        Needle { words: (start, end), ..self }
     }
 
     #[inline]
@@ -55,7 +73,20 @@ impl Needle {
     }
 
     /// Position of the first match at or after `from`.
-    pub fn find(&self, hay: &[u8], from: usize) -> Option<usize> {
+    pub fn find(&self, hay: &[u8], mut from: usize) -> Option<usize> {
+        loop {
+            let at = self.find_bytes(hay, from)?;
+            let end = at + self.bytes.len();
+            let inside_word = (self.words.0 && letter_before(hay, at)) || (self.words.1 && end < hay.len() && is_letter(&hay[end..]));
+            if !inside_word {
+                return Some(at);
+            }
+            from = at + 1;
+        }
+    }
+
+    #[inline]
+    fn find_bytes(&self, hay: &[u8], from: usize) -> Option<usize> {
         if hay.len() < self.bytes.len() || from > hay.len() - self.bytes.len() {
             return None;
         }
@@ -183,6 +214,10 @@ mod tests {
             // SAFETY: SSE2 is part of x86_64.
             assert_eq!(unsafe { n.find_sse2(&hay, 5) }, naive.iter().copied().find(|&p| p >= 5));
         }
+        // Whole words: `_` is no letter, others than ASCII ones are.
+        let hay = "\ncat_1\ncats\nthe cat\n\u{e9}cat\ncat\u{e9}\nCat".as_bytes();
+        let n = Needle::new(b"cat", false).at_words(true, true);
+        assert_eq!(all(&n, hay), [1, 16, 32]);
         // Letters fold; punctuation that differs only in bit 0x20 does not.
         let n = Needle::new(b"a@", false);
         assert_eq!(n.find(b"xxA@", 0), Some(2));

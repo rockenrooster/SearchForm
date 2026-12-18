@@ -2,6 +2,39 @@
 
 Each release's notes; the release workflow copies a version's section onto its GitHub release.
 
+## 0.1.0.3
+
+- Updating from 0.1.0.0 or 0.1.0.1 works while SearchForm sits in the tray: Setup waits until it has saved its index
+  and closed. Before, Setup could give up too early and leave SearchForm closed and not updated.
+- Files that appear in folders you can't open (Store apps in `WindowsApps`, other users' profiles) show at once, as in
+  Everything, if the fast indexing service is installed: it lists such a folder when something in it changes. Before,
+  they showed only after the drive was read again. **Update the service in *Tools > Options*** for this (Windows asks
+  for administrator approval once).
+- The first start reads every drive once more, while the index stays searchable: files that versions before 0.1.0.2
+  missed would never have shown otherwise. That takes seconds with the service and a few minutes without it.
+- Memory goes back to its usual size after a drive was read again.
+
+Searches read the way Everything 1.5 reads them, checked with 380 searches on the same files in both:
+- Letters match with and without their accents: `uber` finds `über`, `lodz` finds `łódź`, `strasse` finds `straße`,
+  in other alphabets too. *Search > Match Diacritics* (Ctrl+M), or `diacritics:` for one term, tells them apart.
+- In a term with `\`, `*` and `?` stay within one folder's name, and `**` spans folders: `c:\work\*.txt` is the text
+  files right in that folder, `c:\work\**.txt` all below it, `src*\*.rs` those in any folder named so. (Before, `*`
+  spanned folders, and such a term had to be the whole path.) `c:` alone is everything on that drive.
+- `ww:` (whole words) takes `_` as the end of a word: `ww:film` finds `film_2019.mkv`.
+- `size:1kb` is every size shown as 1 KB (1,024 to 2,047 bytes), `size:=1kb` exactly that. `!=` and several values
+  with `;` work for sizes, dates and numbers: `size:!=0`, `dm:2020;2024`.
+- `dm:lastweek`, `dm:lastmonth`, `dm:last3days` count back from this moment, and `dm:>last2years` is older than that;
+  `dm:prevweek`, `dm:thismonth`, `dm:next2months` are weeks and months of the calendar. Also `dm:june`, `dm:monday`,
+  `dm:2024-05-31T14`, `dm:05/2024`, `dm:unknown`.
+- `ext:tar.gz`, `ext:` (files without an extension) and `ext:do?x`; `.gitignore` is a file with one.
+- `regex:` terms can hold `|`, `<` and `>`: `regex:^(a|b)`.
+- New: `child:*.mkv` (folders with such a file in them), `childcount:0`, `childfilecount:>1000`, `childfoldercount:`;
+  `path:len:>259` finds the paths that are too long for some programs.
+- `*abc*def*` is 5 to 10 times faster, and paths with wildcards are matched name by name, not path by path.
+- `dupe:` tells folders from files; `sizedupe:` finds folders and empty files too. `video:` no longer takes every
+  `.bin` and `.ps` for a video.
+- `AND`, `OR` and `NOT` are ordinary words now, as in Everything: `|` and `!` are the operators.
+
 ## 0.1.0.2
 
 - The index takes a fifth less memory (200 MB less for 11.6 million files and folders) and a third less disk space

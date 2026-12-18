@@ -13,13 +13,16 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
+use super::letters::Plain;
 use super::sort::{Order, PRESORTED, Packed, SortKey};
 use super::{BIG, Bits, Index, NONE, ODD, Root, Source, name_room, room, secs};
 
 const MAGIC: &[u8; 8] = b"SFINDEX\x01";
 /// 2: the presorted orders are saved too (1 had none: they were sorted at every start).
 /// 3: narrow columns, front-coded names and packed orders (older ones are converted when loaded).
-const FORMAT: u32 = 3;
+/// 4: the same, kept by a version that misses nothing it knows of. Those before 0.1.0.3 could miss changes for good, so
+/// an index of theirs is used as it is while every drive is read once more.
+const FORMAT: u32 = 4;
 const END: &[u8; 8] = b"SFEND\x00\x00\x01";
 /// Names per block of the front-coded names: each is decoded on its own, so a load decodes them in parallel.
 const BLOCK: usize = 1 << 12;
@@ -195,8 +198,9 @@ fn write_names(w: &mut impl Write, names: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Undoes [`write_names`]; also returns where each name starts. `size`: the file's length.
-fn read_names(r: &mut impl Read, n: usize, len: usize, size: u64) -> io::Result<(Vec<u8>, Vec<u32>)> {
+/// Undoes [`write_names`]; also returns where each name starts, and the names with letters that count as others.
+/// `size`: the file's length.
+fn read_names(r: &mut impl Read, n: usize, len: usize, size: u64) -> io::Result<(Vec<u8>, Vec<u32>, Plain)> {
     let rests = get_u64(r)? as usize;
     let mut table: Vec<u64> = read_column(r, 2 * n.div_ceil(BLOCK), 2)?;
     table.extend([rests as u64, len as u64]);
@@ -219,12 +223,16 @@ fn read_names(r: &mut impl Read, n: usize, len: usize, size: u64) -> io::Result<
         blocks.push((&from[t[0] as usize..t[2] as usize], counts, t[1] as usize, out, starts));
         spare = rest;
     }
-    if !blocks.into_par_iter().all(|(from, counts, base, out, starts)| unpack(from, counts, base, out, starts)) {
-        return Err(bad("names"));
-    }
+    let found: Option<Vec<Plain>> = blocks
+        .into_par_iter()
+        .enumerate()
+        .map(|(i, (from, counts, base, out, starts))| unpack(from, counts, base, out, starts).then(|| Plain::find((i * BLOCK) as u32, out)))
+        .collect();
+    let mut plain = Plain::default();
+    found.ok_or_else(|| bad("names"))?.into_iter().for_each(|p| plain.append(&p, 0));
     names.truncate(len);
     starts.truncate(n);
-    Ok((names, starts))
+    Ok((names, starts, plain))
 }
 
 /// One block's names into `out` (which starts at `base` in the names buffer); false if it is damaged.
@@ -285,11 +293,14 @@ fn read(r: &mut impl Read, size: u64) -> io::Result<Index> {
         if entry as usize >= n {
             return Err(bad("root out of range"));
         }
+        if format < 4 {
+            sources.clear(); // without its journals' positions a root is read again (`engine::start_plans`)
+        }
         roots.push(Root { entry, path, sources, pool: pool[0] != 0 });
     }
     let mut idx = Index { roots, changes: 1, epoch: 1, ..Default::default() };
     if format >= 3 {
-        (idx.names, idx.name_off) = read_names(r, n, names_len, size)?;
+        (idx.names, idx.name_off, idx.plain) = read_names(r, n, names_len, size)?;
         idx.parent = read_column(r, n, room(n))?;
         idx.sizes = read_column(r, n, room(n))?;
         idx.big = read_pairs(r, n)?.into_iter().collect();
@@ -371,6 +382,7 @@ fn read(r: &mut impl Read, size: u64) -> io::Result<Index> {
         if idx.name_off.len() != n {
             return Err(bad("name count"));
         }
+        idx.plain = Plain::find(0, &idx.names[1..]);
     }
     idx.alive = Bits::new(n);
     idx.alive.words_mut().copy_from_slice(&words);
@@ -409,6 +421,7 @@ mod tests {
         x.kill(gone);
         let music = x.lookup(r"D:\Music").unwrap();
         x.push(music, b"song (live).wav", Meta { size: 5 << 30, attr: 0x2020, ..meta_file(0, 1_700_000_000) });
+        let cafe = x.push(music, "caf\u{e9}.mp3".as_bytes(), meta_file(1, 1));
         let path = std::env::temp_dir().join(format!("sf-store-{}.db", std::process::id()));
         save(&x, &path).unwrap();
         let y = load(&path).unwrap();
@@ -418,6 +431,7 @@ mod tests {
         assert_eq!(y.roots, x.roots);
         assert_eq!(y.names, x.names);
         assert_eq!(y.name_off, x.name_off);
+        assert_eq!(y.plain.of(cafe), Some(&b"\ncafe.mp3\n"[..]));
         assert_same(&y, &x);
         assert!(y.lookup(r"C:\Windows\win.ini").is_none());
         assert_eq!(y.path(y.lookup(r"c:\windows\system32\notepad.exe").unwrap()), r"C:\Windows\System32\notepad.exe");
@@ -466,6 +480,7 @@ mod tests {
     #[test]
     fn the_previous_format_is_converted() {
         let mut x = sample();
+        x.roots[0].sources.push(Source { volume: r"\\?\Volume{x}\".into(), prefix: String::new(), journal_id: 7, next_usn: 99 });
         let music = x.lookup(r"D:\Music").unwrap();
         x.push(music, b"album.iso", Meta { size: 6 << 30, attr: 0x21, ..meta_file(0, 1_700_000_000) });
         x.sorts.install(crate::index::sort::build(&x, &PRESORTED));
@@ -492,6 +507,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let y = y.unwrap();
         assert_same(&y, &x);
+        assert!(y.roots[0].sources.is_empty(), "read once more");
         assert_eq!(y.size(0), x.size(0));
         for key in [SortKey::Name, SortKey::Size, SortKey::Mtime] {
             assert_eq!(y.sorts.get(key).unwrap().ids, x.sorts.get(key).unwrap().ids, "{key:?}");
@@ -514,8 +530,9 @@ mod tests {
             });
             let mut w = Vec::new();
             write_names(&mut w, &raw).unwrap();
-            let (back, starts) = read_names(&mut w.as_slice(), names.len(), raw.len(), w.len() as u64).unwrap();
+            let (back, starts, plain) = read_names(&mut w.as_slice(), names.len(), raw.len(), w.len() as u64).unwrap();
             assert_eq!(back, raw);
+            assert_eq!(plain.ids().iter().map(|&e| names[e as usize].as_str()).collect::<Vec<_>>(), names.iter().filter(|n| !n.is_ascii()).collect::<Vec<_>>());
             let mut at = 1;
             for (name, &start) in names.iter().zip(&starts) {
                 assert_eq!(start, at);

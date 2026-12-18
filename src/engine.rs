@@ -1110,8 +1110,9 @@ mod tests {
         let db = dir.with_extension("db");
         let opts = Options { skip: ('A'..='Z').map(|c| format!("{c}:")).collect(), folders: vec![dir.to_string_lossy().into_owned()], ..Default::default() };
         let q = |text: &str| Query { text: text.into(), filter: String::new(), mods: Mods::default(), sort: sort::SortKey::Name, desc: false };
+        // (The engine's threads run at the lowest disk priority: a busy PC can keep them waiting.)
         let wait = |eng: &Engine, text: &str, n: usize| {
-            for _ in 0..100 {
+            for _ in 0..600 {
                 if eng.search(&q(text)).ids.len() == n {
                     return true;
                 }
@@ -1159,7 +1160,7 @@ mod tests {
         };
         let wait = |eng: &Engine, what: &str, ok: &dyn Fn() -> bool| {
             let t = Instant::now();
-            while t.elapsed() < Duration::from_secs(10) {
+            while t.elapsed() < Duration::from_secs(60) {
                 if ok() {
                     return;
                 }

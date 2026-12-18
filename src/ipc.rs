@@ -61,7 +61,7 @@ fn sort_of(n: u32) -> (SortKey, bool, u32) {
 }
 
 fn mods_of(flags: u32) -> Mods {
-    Mods { case: flags & 1 != 0, whole_word: flags & 2 != 0, path: flags & 4 != 0, regex: flags & 8 != 0, whole_name: false }
+    Mods { case: flags & 1 != 0, whole_word: flags & 2 != 0, path: flags & 4 != 0, regex: flags & 8 != 0, diacritics: flags & 0x10 != 0, whole_name: false }
 }
 
 fn push_u32(out: &mut Vec<u8>, v: u32) {
