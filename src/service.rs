@@ -320,3 +320,45 @@ pub fn run_elevated(args: &str) -> Option<u32> {
         Some(code)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The service's pipe loop, run in this (unprivileged) test process: requests are framed and answered, a name
+    /// that isn't a volume is refused, and a volume that can't be opened comes back as an error, not a hang.
+    #[test]
+    fn pipe_answers_requests() {
+        STOP.store(false, Ordering::Relaxed);
+        let server = std::thread::spawn(serve_pipe);
+        // A well-formed name of no volume: fails to open even for an administrator, so this never reads a drive.
+        let nowhere = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\";
+        let mut answer = None;
+        for _ in 0..100 {
+            match mft::read_via_service(nowhere) {
+                Err(e) if e.raw_os_error() == Some(2) || e.raw_os_error() == Some(231) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20)); // not listening yet, or busy
+                }
+                other => {
+                    answer = Some(other);
+                    break;
+                }
+            }
+        }
+        let refused = mft::read_via_service(r"C:\Windows");
+        STOP.store(true, Ordering::Relaxed);
+        // Wake the loop so it sees STOP.
+        let p = wide(mft::PIPE);
+        unsafe {
+            let h = CreateFileW(p.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
+            if h != INVALID_HANDLE_VALUE {
+                CloseHandle(h);
+            }
+        }
+        server.join().unwrap();
+        let Err(err) = answer.expect("the pipe answered") else { panic!("read a volume that doesn't exist") };
+        assert!(err.to_string().contains("SearchForm service"), "{err}");
+        let Err(err) = refused else { panic!("read a folder as a volume") };
+        assert!(err.to_string().contains("not a volume"), "{err}");
+    }
+}
