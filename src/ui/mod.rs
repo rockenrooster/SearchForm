@@ -169,6 +169,8 @@ pub struct App {
     edit_brush: windows_sys::Win32::Graphics::Gdi::HBRUSH,
     pub update: Option<crate::update::UpdateCheckResult>,
     menus: menu::Dynamic,
+    /// The list's columns by index (the order they were added; the header may show them in another).
+    cols: Vec<list::Col>,
 }
 
 thread_local! {
@@ -475,32 +477,37 @@ impl App {
     fn show_sort(&mut self, key: SortKey, desc: bool) {
         self.settings.sort = key;
         self.settings.sort_desc = desc;
-        let col = match key {
-            SortKey::Name => 0,
-            SortKey::Path => 1,
-            SortKey::Size => 2,
-            SortKey::Mtime => 3,
-            _ => -1,
-        };
-        list::set_sort_arrow(self.list, col, desc);
+        let col = self.cols.iter().position(|c| c.sort() == key).map_or(-1, |i| i as i32);
+        list::set_sort_arrow(self.list, self.cols.len(), col, desc);
     }
 
     fn set_sort(&mut self, key: SortKey, desc: bool) {
-        self.settings.sort = key;
-        self.settings.sort_desc = desc;
-        let col = match key {
-            SortKey::Name => 0,
-            SortKey::Path => 1,
-            SortKey::Size => 2,
-            SortKey::Mtime => 3,
-            _ => -1,
-        };
-        list::set_sort_arrow(self.list, col, desc);
+        self.show_sort(key, desc);
         self.search();
     }
 
+    /// Shows or hides a column (Name always stays).
+    fn toggle_column(&mut self, c: list::Col) {
+        if c == list::Col::Name {
+            return;
+        }
+        let mut cols = list::current(self.list, &self.cols, &self.metrics);
+        if let Some(i) = cols.iter().position(|x| x.0 == c) {
+            cols.remove(i);
+        } else {
+            cols.push((c, c.width()));
+        }
+        list::set_columns(self.list, &cols, &self.metrics);
+        self.cols = cols.iter().map(|x| x.0).collect();
+        self.settings.columns = cols;
+        let (key, desc) = (self.settings.sort, self.settings.sort_desc);
+        self.show_sort(key, desc);
+        unsafe { InvalidateRect(self.list, std::ptr::null(), 1) };
+        self.settings.save();
+    }
+
     fn apply_metrics(&mut self, dpi: u32) {
-        let widths = list::widths(self.list, &self.metrics);
+        let cols = list::current(self.list, &self.cols, &self.metrics);
         let old = std::mem::replace(&mut self.metrics, Metrics::create(dpi));
         // SAFETY: giving the controls the new fonts before the old ones go.
         unsafe {
@@ -508,7 +515,10 @@ impl App {
             SendMessageW(self.list, WM_SETFONT, self.metrics.font as usize, 1);
         }
         old.destroy();
-        list::set_widths(self.list, &widths, &self.metrics);
+        list::set_columns(self.list, &cols, &self.metrics);
+        self.cols = cols.iter().map(|x| x.0).collect();
+        let (key, desc) = (self.settings.sort, self.settings.sort_desc);
+        self.show_sort(key, desc);
         self.layout();
     }
 
@@ -543,7 +553,7 @@ impl App {
             let r = wp.rcNormalPosition;
             self.settings.window = Some((r.left, r.top, r.right - r.left, r.bottom - r.top, wp.showCmd == SW_SHOWMAXIMIZED as u32));
         }
-        self.settings.widths = list::widths(self.list, &self.metrics);
+        self.settings.columns = list::current(self.list, &self.cols, &self.metrics);
     }
 
     fn remember_search(&mut self) {
@@ -853,6 +863,10 @@ fn run_menu(hwnd: HWND, id: u32) {
         }
         REFRESH => {
             with_app(|a| a.search());
+        }
+        i if (COLUMN..COLUMN + list::Col::ALL.len() as u32).contains(&i) => {
+            let c = list::Col::ALL[(i - COLUMN) as usize];
+            with_app(|a| a.toggle_column(c));
         }
         CASE => {
             with_app(|a| a.toggle(Button::Case));
@@ -1194,7 +1208,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
     }
     match msg {
         WM_INITMENUPOPUP => {
-            with_app(|a| menu::prepare(wparam as HMENU, &a.menus, &a.settings, a.update.as_ref()));
+            with_app(|a| menu::prepare(wparam as HMENU, &a.menus, &a.settings, a.update.as_ref(), &a.cols));
             Some(0)
         }
         WM_SIZE => {
@@ -1300,7 +1314,17 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             Some(0)
         }
         WM_CONTEXTMENU => {
-            let from_list = with_app(|a| a.list == wparam as HWND).unwrap_or(false);
+            let (from_list, header) = with_app(|a| (a.list == wparam as HWND, list::send(a.list, windows_sys::Win32::UI::Controls::LVM_GETHEADER, 0, 0) as HWND == wparam as HWND)).unwrap_or((false, false));
+            if header {
+                let shown = with_app(|a| a.cols.clone()).unwrap_or_default();
+                let items: Vec<(u32, String, bool)> = list::Col::ALL[1..].iter().enumerate().map(|(i, c)| (menu::COLUMN + 1 + i as u32, c.title().to_string(), shown.contains(c))).collect();
+                let (x, y) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
+                let cmd = track(hwnd, popup(&items), x, y);
+                if cmd != 0 {
+                    run_menu(hwnd, cmd);
+                }
+                return Some(0);
+            }
             if from_list {
                 context_menu(hwnd, lparam != -1);
                 return Some(0);
@@ -1494,6 +1518,7 @@ fn on_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
             let idx = a.engine.index.read().unwrap_or_else(|p| p.into_inner());
             let p = list::Paint {
                 list: a.list,
+                cols: &a.cols,
                 ids: &a.results.ids,
                 epoch: a.results.epoch,
                 highlights: &a.results.highlights,
@@ -1534,14 +1559,9 @@ fn on_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
         LVN_ODFINDITEMW => Some(-1),
         LVN_COLUMNCLICK => {
             // SAFETY: NMLISTVIEW for this code.
-            let col = unsafe { &*(lparam as *const NMLISTVIEW) }.iSubItem;
-            let key = match col {
-                0 => SortKey::Name,
-                1 => SortKey::Path,
-                2 => SortKey::Size,
-                _ => SortKey::Mtime,
-            };
+            let col = unsafe { &*(lparam as *const NMLISTVIEW) }.iSubItem.max(0) as usize;
             with_app(|a| {
+                let Some(key) = a.cols.get(col).map(|c| c.sort()) else { return };
                 let desc = if a.settings.sort == key { !a.settings.sort_desc } else { key.descending_first() };
                 a.set_sort(key, desc);
             });
@@ -1650,7 +1670,8 @@ pub fn run(start: Start) -> i32 {
     let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
     let images = unsafe { SHGetFileInfoW(w!("x.txt"), 0x80, &mut info, std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON | 0x10) };
     list::send(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images as isize);
-    list::add_columns(list, &settings.widths, &metrics);
+    list::set_columns(list, &settings.columns, &metrics);
+    let settings_cols: Vec<list::Col> = settings.columns.iter().map(|c| c.0).collect();
     list::apply_theme(list, &theme);
 
     let notify_hwnd = hwnd as usize;
@@ -1689,6 +1710,7 @@ pub fn run(start: Start) -> i32 {
         edit_brush,
         update: None,
         menus,
+        cols: settings_cols,
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {

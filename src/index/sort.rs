@@ -21,10 +21,11 @@ pub enum SortKey {
     Ext,
     Mtime,
     Ctime,
+    Attr,
 }
 
 impl SortKey {
-    pub const ALL: [SortKey; 6] = [SortKey::Name, SortKey::Path, SortKey::Size, SortKey::Ext, SortKey::Mtime, SortKey::Ctime];
+    pub const ALL: [SortKey; 7] = [SortKey::Name, SortKey::Path, SortKey::Size, SortKey::Ext, SortKey::Mtime, SortKey::Ctime, SortKey::Attr];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -34,6 +35,7 @@ impl SortKey {
             SortKey::Ext => "Extension",
             SortKey::Mtime => "Date Modified",
             SortKey::Ctime => "Date Created",
+            SortKey::Attr => "Attributes",
         }
     }
 
@@ -205,6 +207,7 @@ fn cmp_by(idx: &Index, key: SortKey, a: u32, b: u32) -> Ordering {
         SortKey::Size => idx.size[i].cmp(&idx.size[j]).then_with(tie),
         SortKey::Mtime => idx.mtime[i].cmp(&idx.mtime[j]).then_with(tie),
         SortKey::Ctime => idx.ctime[i].cmp(&idx.ctime[j]).then_with(tie),
+        SortKey::Attr => idx.attr[i].cmp(&idx.attr[j]).then_with(tie),
         SortKey::Ext => {
             let (na, nb) = (idx.name(a), idx.name(b));
             let ea = if idx.is_dir(a) { &b""[..] } else { ext_of(na) };
@@ -228,6 +231,7 @@ pub fn fix_ties(idx: &Index, ids: &mut [u32], key: SortKey) {
         SortKey::Size => idx.size[a as usize] == idx.size[b as usize],
         SortKey::Mtime => idx.mtime[a as usize] == idx.mtime[b as usize],
         SortKey::Ctime => idx.ctime[a as usize] == idx.ctime[b as usize],
+        SortKey::Attr => idx.attr[a as usize] == idx.attr[b as usize],
         SortKey::Path | SortKey::Ext => false,
     };
     let mut i = 0;
@@ -249,6 +253,7 @@ pub fn sort_ids(idx: &Index, ids: &mut [u32], key: SortKey) {
         SortKey::Size => ids.par_sort_unstable_by_key(|&e| (idx.size[e as usize], e)),
         SortKey::Mtime => ids.par_sort_unstable_by_key(|&e| (idx.mtime[e as usize], e)),
         SortKey::Ctime => ids.par_sort_unstable_by_key(|&e| (idx.ctime[e as usize], e)),
+        SortKey::Attr => ids.par_sort_unstable_by_key(|&e| (idx.attr[e as usize], e)),
         SortKey::Name => {
             // An 8-byte lowercase prefix settles most comparisons without touching the names again.
             let mut keyed: Vec<(u64, u32)> = ids.par_iter().map(|&e| (prefix_key(idx.name(e)), e)).collect();

@@ -22,6 +22,7 @@ pub const SORT: u32 = 1020; // + index into SORTS
 pub const ASCENDING: u32 = 1030;
 pub const DESCENDING: u32 = 1031;
 pub const REFRESH: u32 = 1040;
+pub const COLUMN: u32 = 1080; // + index into Col::ALL
 pub const CASE: u32 = 1050;
 pub const WORD: u32 = 1051;
 pub const PATH: u32 = 1052;
@@ -39,7 +40,7 @@ pub const UPDATES: u32 = 1511;
 pub const ABOUT: u32 = 1512;
 pub const INSTALL_UPDATE: u32 = 1513;
 
-pub const SORTS: [SortKey; 6] = [SortKey::Name, SortKey::Path, SortKey::Size, SortKey::Ext, SortKey::Mtime, SortKey::Ctime];
+pub const SORTS: [SortKey; 7] = [SortKey::Name, SortKey::Path, SortKey::Size, SortKey::Ext, SortKey::Mtime, SortKey::Ctime, SortKey::Attr];
 
 /// The submenus whose items change (rebuilt each time they open).
 pub struct Dynamic {
@@ -96,6 +97,10 @@ pub fn build() -> (HMENU, Dynamic) {
     item(edit, PROPERTIES, "P&roperties\tAlt+Enter");
 
     let view = sub(bar, "&View");
+    let columns = sub(view, "&Columns");
+    for (i, c) in crate::ui::list::Col::ALL.iter().enumerate().skip(1) {
+        item(columns, COLUMN + i as u32, c.title());
+    }
     let sort = sub(view, "&Sort by");
     for (i, k) in SORTS.iter().enumerate() {
         item(sort, SORT + i as u32, k.label());
@@ -149,13 +154,16 @@ fn shorten(s: &str) -> String {
 }
 
 /// Fills the changing submenus and sets check marks, just before `menu` opens.
-pub fn prepare(menu: HMENU, d: &Dynamic, s: &crate::config::Settings, update: Option<&crate::update::UpdateCheckResult>) {
+pub fn prepare(menu: HMENU, d: &Dynamic, s: &crate::config::Settings, update: Option<&crate::update::UpdateCheckResult>, cols: &[crate::ui::list::Col]) {
     let check = |id: u32, on: bool| unsafe {
         CheckMenuItem(menu, id, MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED });
     };
     let radio = |first: u32, last: u32, on: u32| unsafe {
         CheckMenuRadioItem(menu, first, last, on, MF_BYCOMMAND);
     };
+    for (i, c) in crate::ui::list::Col::ALL.iter().enumerate().skip(1) {
+        check(COLUMN + i as u32, cols.contains(c));
+    }
     check(CASE, s.match_case);
     check(WORD, s.whole_word);
     check(PATH, s.match_path);

@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use crate::ui::list::Col;
 use searchform::engine::Options;
 use searchform::index::sort::SortKey;
 use searchform::win;
@@ -25,8 +26,8 @@ pub struct Settings {
     pub regex: bool,
     pub sort: SortKey,
     pub sort_desc: bool,
-    /// Column widths at 100% scaling: name, path, size, date modified.
-    pub widths: [i32; 4],
+    /// The result columns, in order, with widths at 100% scaling (Name always first).
+    pub columns: Vec<(Col, i32)>,
     /// x, y, width, height (physical pixels), maximized.
     pub window: Option<(i32, i32, i32, i32, bool)>,
     pub filter: usize,
@@ -51,7 +52,7 @@ impl Default for Settings {
             regex: false,
             sort: SortKey::Name,
             sort_desc: false,
-            widths: [260, 420, 90, 140],
+            columns: [Col::Name, Col::Path, Col::Size, Col::Mtime].iter().map(|c| (*c, c.width())).collect(),
             window: None,
             filter: 0,
             index: Options::default(),
@@ -102,12 +103,21 @@ impl Settings {
                 "regex" => s.regex = flag(v),
                 "sort" => s.sort = SortKey::parse(v).unwrap_or(SortKey::Name),
                 "sort_desc" => s.sort_desc = flag(v),
-                "widths" => {
-                    for (slot, w) in s.widths.iter_mut().zip(v.split(',')) {
-                        if let Ok(w) = w.trim().parse::<i32>() {
-                            *slot = w.clamp(30, 3000);
+                "columns" => {
+                    let mut cols: Vec<(Col, i32)> = Vec::new();
+                    for part in v.split(',') {
+                        let (k, w) = part.split_once(':').unwrap_or((part, ""));
+                        if let Some(c) = Col::parse(k) {
+                            if !cols.iter().any(|x| x.0 == c) {
+                                cols.push((c, w.trim().parse::<i32>().map_or(c.width(), |w| w.clamp(30, 3000))));
+                            }
                         }
                     }
+                    // Name first, always.
+                    cols.retain(|x| x.0 != Col::Name);
+                    let name = v.split(',').find_map(|p| p.strip_prefix("name:")).and_then(|w| w.trim().parse::<i32>().ok());
+                    cols.insert(0, (Col::Name, name.map_or(Col::Name.width(), |w| w.clamp(30, 3000))));
+                    s.columns = cols;
                 }
                 "window" => {
                     let p: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -147,7 +157,7 @@ impl Settings {
         put("regex", b(self.regex).into());
         put("sort", self.sort.label().into());
         put("sort_desc", b(self.sort_desc).into());
-        put("widths", self.widths.iter().map(|w| w.to_string()).collect::<Vec<_>>().join(","));
+        put("columns", self.columns.iter().map(|(c, w)| format!("{}:{w}", c.key())).collect::<Vec<_>>().join(","));
         if let Some((x, y, w, h, m)) = self.window {
             put("window", format!("{x},{y},{w},{h},{}", m as i32));
         }
@@ -185,7 +195,7 @@ mod tests {
             hotkey: (3, 0x20),
             sort: SortKey::Mtime,
             sort_desc: true,
-            widths: [100, 200, 80, 120],
+            columns: vec![(Col::Name, 100), (Col::Size, 80), (Col::Attr, 70), (Col::Ctime, 120)],
             window: Some((10, 20, 900, 600, false)),
             history: vec!["foo bar".into(), "ext:jpg".into()],
             bookmarks: vec![("Pictures".into(), "pic: size:>1mb".into()), ("x".into(), "a|b".into())],
@@ -194,6 +204,8 @@ mod tests {
         s.index.skip = vec!["E:".into()];
         s.index.exclude = vec![r"C:\Windows\WinSxS".into(), r"D:\tmp".into()];
         assert_eq!(Settings::parse(&s.render()), s);
-        assert_eq!(Settings::parse("garbage\nsort = nonsense\nwidths = x"), Settings::default());
+        assert_eq!(Settings::parse("garbage\nsort = nonsense\ncolumns = x"), Settings { columns: vec![(Col::Name, 260)], ..Settings::default() });
+        // Name comes first even when the file says otherwise.
+        assert_eq!(Settings::parse("columns = path:300,name:200").columns, vec![(Col::Name, 200), (Col::Path, 300)]);
     }
 }

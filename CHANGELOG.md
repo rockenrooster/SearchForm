@@ -14,5 +14,7 @@ Each release's notes; the release workflow copies a version's section onto its G
 - The optional fast indexing service reads drives' MFT (seconds instead of minutes for a first index).
 - Menu bar like Everything's (File, Edit, View, Search, Bookmarks, Tools, Help), Explorer's context menu, drag and
   drop, copy, Recycle Bin, Properties, export to `.efu`/CSV/text, bookmarks and recent searches, tray icon, hotkey.
+- Columns: Name, Path, Size, Extension, Date Modified, Date Created, Attributes (View > Columns or right-click the
+  header; drag to reorder); sort by any of them.
 - Answers Everything's IPC (`es.exe -instance SearchForm`, launchers).
 - Signed updates from GitHub releases.

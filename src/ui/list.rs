@@ -11,7 +11,7 @@ use windows_sys::Win32::UI::Controls::{
     CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT, HDF_SORTDOWN, HDF_SORTUP,
     HDI_FORMAT, HDITEMW, HDM_GETITEMW, HDM_SETITEMW, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT,
     LVCOLUMNW, LVIR_BOUNDS, LVIS_SELECTED, LVM_GETCOLUMNWIDTH, LVM_GETHEADER, LVM_GETITEMRECT, LVM_GETITEMSTATE,
-    LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+    LVM_DELETECOLUMN, LVM_GETCOLUMNORDERARRAY, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
     LVNI_SELECTED, NMCUSTOMDRAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
@@ -19,23 +19,93 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
 use super::shell;
 use super::theme::{Metrics, Style, Theme, style_control};
 use searchform::index::Index;
+use searchform::index::sort::{self, SortKey};
 use searchform::search::Text;
 use searchform::win::{format_filetime, format_size};
 
-pub const COLUMNS: [&str; 4] = ["Name", "Path", "Size", "Date Modified"];
+/// A results column. Name is always there and always first; the others come and go (View > Columns, or a
+/// right-click on the header), as in Everything.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Col {
+    Name,
+    Path,
+    Size,
+    Ext,
+    Mtime,
+    Ctime,
+    Attr,
+}
+
+impl Col {
+    pub const ALL: [Col; 7] = [Col::Name, Col::Path, Col::Size, Col::Ext, Col::Mtime, Col::Ctime, Col::Attr];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Col::Name => "Name",
+            Col::Path => "Path",
+            Col::Size => "Size",
+            Col::Ext => "Extension",
+            Col::Mtime => "Date Modified",
+            Col::Ctime => "Date Created",
+            Col::Attr => "Attributes",
+        }
+    }
+
+    /// The name in settings.ini.
+    pub fn key(self) -> &'static str {
+        match self {
+            Col::Name => "name",
+            Col::Path => "path",
+            Col::Size => "size",
+            Col::Ext => "ext",
+            Col::Mtime => "dm",
+            Col::Ctime => "dc",
+            Col::Attr => "attr",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Col> {
+        Col::ALL.into_iter().find(|c| c.key() == s.trim())
+    }
+
+    pub fn sort(self) -> SortKey {
+        match self {
+            Col::Name => SortKey::Name,
+            Col::Path => SortKey::Path,
+            Col::Size => SortKey::Size,
+            Col::Ext => SortKey::Ext,
+            Col::Mtime => SortKey::Mtime,
+            Col::Ctime => SortKey::Ctime,
+            Col::Attr => SortKey::Attr,
+        }
+    }
+
+    /// Width at 100% scaling.
+    pub fn width(self) -> i32 {
+        match self {
+            Col::Name => 260,
+            Col::Path => 420,
+            Col::Size | Col::Ext => 90,
+            Col::Mtime | Col::Ctime => 140,
+            Col::Attr => 80,
+        }
+    }
+}
 
 pub fn send(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     // SAFETY: plain message send.
     unsafe { SendMessageW(h, msg, w, l) }
 }
 
-pub fn add_columns(list: HWND, widths: &[i32; 4], m: &Metrics) {
-    for (i, title) in COLUMNS.iter().enumerate() {
-        let mut t: Vec<u16> = title.encode_utf16().chain([0]).collect();
+/// Replaces the list's columns with `cols` (kind and width at 100% scaling), in that order.
+pub fn set_columns(list: HWND, cols: &[(Col, i32)], m: &Metrics) {
+    while send(list, LVM_DELETECOLUMN, 0, 0) != 0 {}
+    for (i, (c, width)) in cols.iter().enumerate() {
+        let mut t: Vec<u16> = c.title().encode_utf16().chain([0]).collect();
         let col = LVCOLUMNW {
             mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT,
-            fmt: if i == 2 { LVCFMT_RIGHT } else { LVCFMT_LEFT },
-            cx: m.px(widths[i]),
+            fmt: if *c == Col::Size { LVCFMT_RIGHT } else { LVCFMT_LEFT },
+            cx: m.px(*width),
             pszText: t.as_mut_ptr(),
             ..unsafe { std::mem::zeroed() }
         };
@@ -43,19 +113,24 @@ pub fn add_columns(list: HWND, widths: &[i32; 4], m: &Metrics) {
     }
 }
 
-pub fn widths(list: HWND, m: &Metrics) -> [i32; 4] {
-    let mut out = [0; 4];
-    for (i, w) in out.iter_mut().enumerate() {
-        let px = send(list, LVM_GETCOLUMNWIDTH, i, 0) as i32;
-        *w = (px * 96 + m.dpi as i32 / 2) / m.dpi as i32;
+/// Column indexes in the order they show (the header lets them be dragged around).
+pub fn visual_order(list: HWND, n: usize) -> Vec<usize> {
+    let mut order = vec![0i32; n];
+    if n == 0 || send(list, LVM_GETCOLUMNORDERARRAY, n, order.as_mut_ptr() as isize) == 0 {
+        return (0..n).collect();
     }
-    out
+    order.into_iter().map(|i| (i.max(0) as usize).min(n - 1)).collect()
 }
 
-pub fn set_widths(list: HWND, widths: &[i32; 4], m: &Metrics) {
-    for (i, w) in widths.iter().enumerate() {
-        send(list, LVM_SETCOLUMNWIDTH, i, m.px(*w) as isize);
-    }
+/// The columns as they show now (order and widths at 100% scaling), for saving.
+pub fn current(list: HWND, cols: &[Col], m: &Metrics) -> Vec<(Col, i32)> {
+    visual_order(list, cols.len())
+        .into_iter()
+        .map(|i| {
+            let px = send(list, LVM_GETCOLUMNWIDTH, i, 0) as i32;
+            (cols[i], ((px * 96 + m.dpi as i32 / 2) / m.dpi as i32).max(30))
+        })
+        .collect()
 }
 
 pub fn apply_theme(list: HWND, theme: &Theme) {
@@ -68,9 +143,9 @@ pub fn apply_theme(list: HWND, theme: &Theme) {
 }
 
 /// The sort arrow on the column `sorted` (-1 for none).
-pub fn set_sort_arrow(list: HWND, sorted: i32, desc: bool) {
+pub fn set_sort_arrow(list: HWND, count: usize, sorted: i32, desc: bool) {
     let header = send(list, LVM_GETHEADER, 0, 0) as HWND;
-    for i in 0..COLUMNS.len() {
+    for i in 0..count {
         let mut item: HDITEMW = unsafe { std::mem::zeroed() };
         item.mask = HDI_FORMAT;
         if send(header, HDM_GETITEMW, i, &mut item as *mut HDITEMW as isize) == 0 {
@@ -105,6 +180,7 @@ fn row_rect(list: HWND, row: usize) -> Option<RECT> {
 /// What the painter needs from the app for one paint.
 pub struct Paint<'a> {
     pub list: HWND,
+    pub cols: &'a [Col],
     pub ids: &'a searchform::index::sort::Ids,
     pub epoch: u64,
     pub highlights: &'a [Text],
@@ -243,20 +319,22 @@ fn draw_row(p: &Paint, hdc: HDC, row: usize) {
         idx.path_into(parent, &mut path_b);
     }
     let path_w = searchform::index::wtf8_to_wide(&path_b, false);
-    let size = if dir && idx.parent[id as usize] == searchform::index::NONE { String::new() } else { format_size(idx.size[id as usize]) };
-    let date = format_filetime(idx.mtime[id as usize]);
-
+    let i = id as usize;
     let pad = m.px(6);
     let mut left = bounds.left;
-    for col in 0..4 {
-        let w = send(p.list, LVM_GETCOLUMNWIDTH, col, 0) as i32;
+    for c in visual_order(p.list, p.cols.len()) {
+        let w = send(p.list, LVM_GETCOLUMNWIDTH, c, 0) as i32;
         let cell = RECT { left: left + pad, top: bounds.top, right: left + w - pad, bottom: bounds.bottom };
         left += w;
         if cell.right <= cell.left {
             continue;
         }
-        match col {
-            0 => {
+        let plain = |s: String, flags: u32| {
+            let w: Vec<u16> = s.encode_utf16().collect();
+            draw_text(hdc, &cell, &w, &[], m, flags, (dim, hit));
+        };
+        match p.cols[c] {
+            Col::Name => {
                 let icon = m.px(16);
                 let (list, index) = shell::icon_for(name, dir);
                 shell::draw_icon(list, index, hdc, cell.left, bounds.top + (bounds.bottom - bounds.top - icon) / 2);
@@ -264,20 +342,29 @@ fn draw_row(p: &Paint, hdc: HDC, row: usize) {
                 let hits = matched(&name_w, &needles(p.highlights, false));
                 draw_text(hdc, &text, &name_w, &hits, m, DT_LEFT | DT_END_ELLIPSIS, (fore, hit));
             }
-            1 => {
+            Col::Path => {
                 let hits = matched(&path_w, &needles(p.highlights, true));
                 draw_text(hdc, &cell, &path_w, &hits, m, DT_LEFT | DT_PATH_ELLIPSIS, (dim, hit));
             }
-            2 => {
-                let w: Vec<u16> = size.encode_utf16().collect();
-                draw_text(hdc, &cell, &w, &[], m, DT_RIGHT, (dim, hit));
+            Col::Size => {
+                let root = dir && idx.parent[i] == searchform::index::NONE;
+                plain(if root { String::new() } else { format_size(idx.size[i]) }, DT_RIGHT);
             }
-            _ => {
-                let w: Vec<u16> = date.encode_utf16().collect();
-                draw_text(hdc, &cell, &w, &[], m, DT_LEFT, (dim, hit));
-            }
+            Col::Ext => plain(if dir { String::new() } else { String::from_utf8_lossy(sort::ext_of(name)).to_lowercase() }, DT_LEFT),
+            Col::Mtime => plain(format_filetime(idx.mtime[i]), DT_LEFT),
+            Col::Ctime => plain(format_filetime(idx.ctime[i]), DT_LEFT),
+            Col::Attr => plain(attr_letters(idx.attr[i]), DT_LEFT),
         }
     }
+}
+
+/// Attributes as Everything shows them: R H S D A C E ... for the bits that are set.
+pub fn attr_letters(a: u32) -> String {
+    [(0x1, 'R'), (0x2, 'H'), (0x4, 'S'), (0x10, 'D'), (0x20, 'A'), (0x100, 'T'), (0x200, 'P'), (0x400, 'L'), (0x800, 'C'), (0x1000, 'O'), (0x2000, 'I'), (0x4000, 'E')]
+        .iter()
+        .filter(|(bit, _)| a & bit != 0)
+        .map(|(_, c)| *c)
+        .collect()
 }
 
 #[cfg(test)]
@@ -290,5 +377,7 @@ mod tests {
         let hits = matched(&text, &[vec![b'p' as u16, b'a' as u16], ".exe".encode_utf16().collect()]);
         let s: String = hits.iter().map(|&h| if h { '^' } else { ' ' }).collect();
         assert_eq!(s, "    ^^ ^^^^");
+        assert_eq!(attr_letters(0x10 | 0x2 | 0x4), "HSD");
+        assert_eq!(Col::parse("dc"), Some(Col::Ctime));
     }
 }

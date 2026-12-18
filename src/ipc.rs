@@ -54,6 +54,7 @@ fn sort_of(n: u32) -> (SortKey, bool, u32) {
         7..=10 => (SortKey::Ext, desc, if desc { 8 } else { 7 }),
         11 | 12 => (SortKey::Ctime, desc, n),
         13 | 14 => (SortKey::Mtime, desc, n),
+        15 | 16 => (SortKey::Attr, desc, n),
         2 => (SortKey::Name, true, 2),
         _ => (SortKey::Name, false, 1),
     }
