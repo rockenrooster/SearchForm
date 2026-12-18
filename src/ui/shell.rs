@@ -278,6 +278,70 @@ pub fn icon_for(name: &[u8], dir: bool) -> (HIMAGELIST, i32) {
     })
 }
 
+/// Files whose icon is their own (programs, shortcuts, icons), not their type's.
+pub fn has_own_icon(name: &[u8], dir: bool) -> bool {
+    const OWN: [&[u8]; 9] = [b"exe", b"lnk", b"ico", b"url", b"cpl", b"msc", b"scr", b"appref-ms", b"cur"];
+    !dir && memchr::memrchr(b'.', name).is_some_and(|i| OWN.iter().any(|e| e.eq_ignore_ascii_case(&name[i + 1..])))
+}
+
+thread_local! {
+    /// Own icons by entry id for one index epoch, and the ids already asked for.
+    static OWN: RefCell<(u64, HashMap<u32, i32>, std::collections::HashSet<u32>)> = RefCell::new((0, HashMap::new(), Default::default()));
+}
+
+static LOADER: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(u64, u32, Vec<u16>)>>> = std::sync::OnceLock::new();
+
+/// A file's own icon: from the cache, else None (its type's icon is drawn meanwhile) and it is loaded on a
+/// background thread, which posts `msg` to `hwnd` (wparam: entry id, lparam: epoch << 32 | icon index).
+pub fn own_icon(hwnd: HWND, msg: u32, epoch: u64, id: u32, path: impl FnOnce() -> String) -> Option<i32> {
+    OWN.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != epoch {
+            *c = (epoch, HashMap::new(), Default::default());
+        }
+        if let Some(&i) = c.1.get(&id) {
+            return Some(i);
+        }
+        if c.2.insert(id) {
+            let tx = LOADER.get_or_init(|| {
+                let (tx, rx) = std::sync::mpsc::channel::<(u64, u32, Vec<u16>)>();
+                let h = hwnd as usize;
+                std::thread::spawn(move || {
+                    // SAFETY: COM for this thread (some icon handlers need it).
+                    unsafe { windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 2) };
+                    while let Ok((epoch, id, path)) = rx.recv() {
+                        let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+                        // SAFETY: a NUL-terminated path; this reads the file's own icon.
+                        let ok = unsafe {
+                            SHGetFileInfoW(path.as_ptr(), 0, &mut info, std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON)
+                        } != 0;
+                        if ok {
+                            let l = ((epoch as i64) << 32 | (info.iIcon as u32 as i64)) as isize;
+                            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(h as HWND, msg, id as usize, l) };
+                        }
+                    }
+                });
+                std::sync::Mutex::new(tx)
+            });
+            let _ = tx.lock().unwrap_or_else(|p| p.into_inner()).send((epoch, id, wide(&path())));
+        }
+        None
+    })
+}
+
+/// An own icon arrived from the loader. True if it is for the current epoch (the row should repaint).
+pub fn own_icon_loaded(id: u32, lparam: isize) -> bool {
+    let (epoch, index) = ((lparam as i64 >> 32) as u64, lparam as u32 as i32);
+    OWN.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != (epoch & 0xFFFF_FFFF) && c.0 != epoch {
+            return false;
+        }
+        c.1.insert(id, index);
+        true
+    })
+}
+
 pub fn draw_icon(list: HIMAGELIST, index: i32, hdc: windows_sys::Win32::Graphics::Gdi::HDC, x: i32, y: i32) {
     if list != 0 {
         // SAFETY: the system image list and an index from it.

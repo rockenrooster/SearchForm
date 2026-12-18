@@ -180,6 +180,8 @@ fn row_rect(list: HWND, row: usize) -> Option<RECT> {
 /// What the painter needs from the app for one paint.
 pub struct Paint<'a> {
     pub list: HWND,
+    /// Where loaded icons are announced.
+    pub notify: HWND,
     pub cols: &'a [Col],
     pub ids: &'a searchform::index::sort::Ids,
     pub epoch: u64,
@@ -336,7 +338,12 @@ fn draw_row(p: &Paint, hdc: HDC, row: usize) {
         match p.cols[c] {
             Col::Name => {
                 let icon = m.px(16);
-                let (list, index) = shell::icon_for(name, dir);
+                let (list, mut index) = shell::icon_for(name, dir);
+                if shell::has_own_icon(name, dir) {
+                    if let Some(own) = shell::own_icon(p.notify, super::WM_ICON, p.epoch & 0xFFFF_FFFF, id, || idx.path(id)) {
+                        index = own;
+                    }
+                }
                 shell::draw_icon(list, index, hdc, cell.left, bounds.top + (bounds.bottom - bounds.top - icon) / 2);
                 let text = RECT { left: cell.left + icon + m.px(6), ..cell };
                 let hits = matched(&name_w, &needles(p.highlights, false));

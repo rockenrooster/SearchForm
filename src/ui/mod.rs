@@ -62,6 +62,8 @@ pub const WM_QUIT_APP: u32 = WM_APP + 5;
 pub const WM_UPDATE: u32 = WM_APP + 6;
 /// The fast indexing service was installed or removed (wparam: bit 0 = installed, bit 1 = it worked).
 pub const WM_SERVICE: u32 = WM_APP + 7;
+/// A file's own icon was loaded (wparam: entry id, lparam: epoch << 32 | icon index).
+pub const WM_ICON: u32 = WM_APP + 8;
 pub const MAIN_CLASS: &str = "SearchForm.Main";
 
 const TIMER_RESEARCH: usize = 1;
@@ -1433,6 +1435,12 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             crate::update::on_result(hwnd, wparam, lparam);
             Some(0)
         }
+        WM_ICON => {
+            if shell::own_icon_loaded(wparam as u32, lparam) {
+                with_app(|a| unsafe { InvalidateRect(a.list, std::ptr::null(), 0) });
+            }
+            Some(0)
+        }
         WM_SERVICE => {
             let (install, ok) = (wparam & 1 != 0, wparam & 2 != 0);
             if install && ok {
@@ -1519,6 +1527,7 @@ fn on_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
             let idx = a.engine.index.read().unwrap_or_else(|p| p.into_inner());
             let p = list::Paint {
                 list: a.list,
+                notify: a.hwnd,
                 cols: &a.cols,
                 ids: &a.results.ids,
                 epoch: a.results.epoch,
