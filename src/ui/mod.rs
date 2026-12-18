@@ -1343,7 +1343,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         WM_ENGINE => {
             with_app(|a| {
                 unsafe {
-                    SetTimer(hwnd, TIMER_RESEARCH, 400, None);
+                    SetTimer(hwnd, TIMER_RESEARCH, 250, None);
                     SetTimer(hwnd, TIMER_STATUS, 1000, None);
                 }
                 a.invalidate_status();

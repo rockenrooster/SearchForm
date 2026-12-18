@@ -387,7 +387,7 @@ fn watch_journal(eng: Arc<Engine>, root: String, volume: String, prefix: String,
             match j.read(id, usn) {
                 Ok(b) => {
                     if b.next_usn == usn {
-                        sleep_unless_stopped(&eng, Duration::from_millis(500));
+                        sleep_unless_stopped(&eng, Duration::from_millis(250));
                         continue;
                     }
                     let mut folders = Vec::new();
@@ -617,7 +617,7 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, mut opts: Options) {
     let mut last_save = Instant::now();
     let mut last_orders = Instant::now();
     loop {
-        let job = rx.recv_timeout(Duration::from_millis(250));
+        let job = rx.recv_timeout(Duration::from_millis(100));
         match job {
             Ok(Job::Dirty { folders, position }) => {
                 pending.extend(folders);
@@ -706,9 +706,9 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, mut opts: Options) {
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
-        // Changed folders: after a quiet moment, or every two seconds while changes keep coming.
+        // Changed folders: after a quiet moment, or every second while changes keep coming.
         if let Some(first) = first_pending {
-            if last_event.elapsed() > Duration::from_millis(300) || first.elapsed() > Duration::from_secs(2) {
+            if last_event.elapsed() > Duration::from_millis(200) || first.elapsed() > Duration::from_secs(1) {
                 apply_pending(&eng, &mut pending, &mut positions, &opts.exclude);
                 fold_used_orders(&eng);
                 first_pending = None;
