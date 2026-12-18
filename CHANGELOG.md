@@ -7,7 +7,7 @@ Each release's notes; the release workflow copies a version's section onto its G
 - First release: an Everything-style index of every file and folder on the fixed drives, searched as you type, with
   Everything's search syntax (wildcards, `|` `!` `< >`, quotes, `ext:` `size:` `dm:` `dc:` `attrib:` `parent:`
   `path:` `case:` `ww:` `wfn:` `regex:` `file:` `folder:` `len:` `depth:` `empty:` `root:` `dupe:` `sizedupe:`,
-  the file-kind macros).
+  the file-kind macros); folders have their total size, and cloud folders (OneDrive) are indexed like any other.
 - StableBit DrivePool pools found automatically, read through their member disks and kept current through the
   members' change journals; duplicated files show once.
 - Kept current from the drives' USN change journals without administrator rights, also across restarts; drives
