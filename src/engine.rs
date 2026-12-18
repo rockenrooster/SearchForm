@@ -554,24 +554,31 @@ fn rescan_folder(eng: &Engine, path: &str, exclude: &[String]) {
 /// order that doesn't exist yet. With `all`, every order (a root was just read); else only those searched with in
 /// the last ten minutes: an unused order just collects marks, which a search sorts in (and the next fold clears).
 fn maintain_orders(eng: &Engine, all: bool, stale_for_long: bool) {
-    let keys: Vec<sort::SortKey> = if all {
-        sort::PRESORTED.to_vec()
+    // (key, searched with in the last ten seconds: someone is searching now)
+    let keys: Vec<(sort::SortKey, bool)> = if all {
+        sort::PRESORTED.iter().map(|k| (*k, true)).collect()
     } else {
         let used = eng.used.lock().unwrap_or_else(|p| p.into_inner());
-        sort::PRESORTED.iter().copied().filter(|k| used.get(k).is_some_and(|t| t.elapsed() < Duration::from_secs(600))).collect()
+        sort::PRESORTED
+            .iter()
+            .copied()
+            .filter_map(|k| used.get(&k).filter(|t| t.elapsed() < Duration::from_secs(600)).map(|t| (k, t.elapsed() < Duration::from_secs(10))))
+            .collect()
     };
     let t = Instant::now();
     let done: Vec<(sort::SortKey, sort::Order)> = win::background_pool().install(|| {
         let idx = eng.index.read().unwrap_or_else(|p| p.into_inner());
         let n = idx.len();
         let mut out = Vec::new();
-        for k in keys {
+        for (k, active) in keys {
             match idx.sorts.get(k) {
                 None => out.extend(sort::build(&idx, &[k])),
                 Some(_) => match idx.sorts.backlog_of(k, n) {
                     0 => {}
-                    // A few thousand changes cost a search a few milliseconds to sort in: not worth a fold yet.
-                    b if !all && b < 5000 && !stale_for_long => {}
+                    // A few thousand changes cost a search a few milliseconds to sort in: not worth a fold yet,
+                    // unless someone is searching right now (then the order is kept clean, so a search for
+                    // everything is the order itself).
+                    b if !all && !active && b < 5000 && !stale_for_long => {}
                     // Most of it new (a root was just read): sorting it all beats placing each one.
                     b if b > n / 8 => out.extend(sort::build(&idx, &[k])),
                     _ => out.extend(sort::fold(&idx, k).map(|o| (k, o))),

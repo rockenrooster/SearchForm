@@ -28,8 +28,8 @@ What it adds:
   doesn't have. A file DrivePool keeps on two disks shows once, under the pool's drive letter.
 - **Faster searches.** One SIMD scan over all names at once, on every core, instead of a call per name; presorted
   results; later terms of an AND checked only against what the first term found. On the PC it was built on (10.9
-  million files, Ryzen 9 5950X), the same 16 searches through the same IPC took **195 ms in SearchForm and 640 ms in
-  Everything 1.5a** (3.3 times faster; table below).
+  million files, Ryzen 9 5950X), the same 16 searches through the same IPC took **330 ms in SearchForm and 784 ms in
+  Everything 1.5a** (2.4 times faster, faster in 15 of the 16; table below).
 - **No administrator rights needed.** Without them, the first index lists folders (minutes on a big system drive,
   once); after that the index is saved and the change journals, which any user may read, keep it current, also while
   SearchForm wasn't running. The optional fast indexing service reads each drive's MFT instead (seconds).
@@ -106,31 +106,34 @@ seconds through the pool, without the service.
 ## Speed
 
 The same searches, sent to both programs the same way (Everything's IPC, QUERY2, first 100 results sorted by name),
-15 runs each after a warm-up, median, on 10.9 million files (C: plus two DrivePool pools), Ryzen 9 5950X, 64 GB.
-Everything 1.5a has its service installed; SearchForm was listing folders (no service), so it sees a few hundred
-thousand fewer files (folders a standard user can't open).
+5 runs each after a warm-up, median, on 10.9 million files (C: plus two DrivePool pools), Ryzen 9 5950X, 64 GB, with
+the PC in normal use. Everything 1.5a has its service installed; SearchForm was listing folders (no service), so it
+sees a few hundred thousand fewer files (folders a standard user can't open).
 
 | Search | Everything 1.5a | SearchForm | |
 |---|---:|---:|---:|
-| `notepad` | 25.5 ms | 9.0 ms | 2.8x |
-| `exe` | 27.5 ms | 12.1 ms | 2.3x |
-| `*.mp4` | 24.7 ms | 9.4 ms | 2.6x |
-| `ext:jpg;png` | 23.3 ms | 16.3 ms | 1.4x |
-| `windows\system32` | 48.1 ms | 21.1 ms | 2.3x |
-| `size:>1gb` | 26.8 ms | 6.6 ms | 4.1x |
-| `dm:today` | 29.1 ms | 8.6 ms | 3.4x |
-| `foo bar` | 28.4 ms | 9.3 ms | 3.1x |
-| `a` (6.3 million results) | 52.3 ms | 18.5 ms | 2.8x |
-| *(empty: everything)* | 0.30 ms | 0.72 ms | 0.4x |
-| `!e` | 37.0 ms | 16.9 ms | 2.2x |
-| `regex:^[0-9]+\.txt$` | 193.5 ms | 9.1 ms | 21.4x |
-| `readme\|license` | 37.3 ms | 21.4 ms | 1.7x |
-| `C:\Users\ *.lnk` | 26.4 ms | 9.8 ms | 2.7x |
-| `wfn:desktop.ini` | 25.3 ms | 9.5 ms | 2.7x |
-| `*abc*def*` | 34.7 ms | 16.9 ms | 2.1x |
-| **All 16** | **640 ms** | **195 ms** | **3.3x** |
+| `notepad` | 33.7 ms | 13.7 ms | 2.5x |
+| `exe` | 36.3 ms | 18.9 ms | 1.9x |
+| `*.mp4` | 32.3 ms | 14.4 ms | 2.2x |
+| `ext:jpg;png` | 31.7 ms | 22.5 ms | 1.4x |
+| `windows\system32` | 59.9 ms | 30.1 ms | 2.0x |
+| `size:>1gb` | 32.5 ms | 9.1 ms | 3.6x |
+| `dm:today` | 39.6 ms | 13.2 ms | 3.0x |
+| `foo bar` | 32.8 ms | 13.7 ms | 2.4x |
+| `a` (6.4 million results) | 79.1 ms | 37.9 ms | 2.1x |
+| *(empty: everything)* | 0.7 ms | 28.5 ms | 0.02x |
+| `!e` | 62.4 ms | 30.6 ms | 2.0x |
+| `regex:^[0-9]+\.txt$` | 193.0 ms | 14.2 ms | 13.6x |
+| `readme\|license` | 43.1 ms | 33.9 ms | 1.3x |
+| `C:\Users\ *.lnk` | 35.8 ms | 15.5 ms | 2.3x |
+| `wfn:desktop.ini` | 34.0 ms | 14.2 ms | 2.4x |
+| `*abc*def*` | 37.2 ms | 20.0 ms | 1.9x |
+| **All 16** | **784 ms** | **330 ms** | **2.4x** |
 
-Run it yourself with both programs open: `cargo run --release --example bench`.
+The one search Everything wins is the empty one while files keep changing: Everything keeps its sorted list current
+on every change, SearchForm sorts the changes into it per search (and folds them in every two seconds while you
+search, which keeps a background SearchForm almost idle). With no files changing it is the sorted list itself
+(0.7 ms). Run it yourself with both programs open: `cargo run --release --example bench`.
 
 ## Files and uninstalling
 

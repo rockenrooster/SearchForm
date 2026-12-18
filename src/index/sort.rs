@@ -389,18 +389,35 @@ pub fn ordered(idx: &Index, hits: &Bits, key: SortKey, desc: bool) -> Ids {
 }
 
 /// Merges the few new or changed hits `b` into the presorted hits `a` (both in `key` order): each of `b` finds its
-/// place in `a` by binary search, and `a` is copied in runs between those places. Comparing every element (a
-/// plain merge) would compare names millions of times for a handful of new files.
+/// place in `a` by binary search, and the result is written in parallel, a run of `a` then one of `b` at a time.
+/// Comparing every element (a plain merge) would compare names millions of times for a handful of new files.
 fn merge(idx: &Index, key: SortKey, a: &[u32], b: &[u32]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let mut from = 0;
-    for &x in b {
-        let at = from + a[from..].partition_point(|&y| cmp_by(idx, key, y, x) == Ordering::Less);
-        out.extend_from_slice(&a[from..at]);
-        out.push(x);
-        from = at;
+    // Places in `a`, non-decreasing because `b` is sorted the same way.
+    let pos: Vec<usize> = b.par_iter().map(|&x| a.partition_point(|&y| cmp_by(idx, key, y, x) == Ordering::Less)).collect();
+    let total = a.len() + b.len();
+    let mut out: Vec<u32> = Vec::with_capacity(total);
+    {
+        // Segment i: a[pos[i-1]..pos[i]] then b[i] (the last one: the rest of `a`).
+        let mut spare: &mut [MaybeUninit<u32>] = &mut out.spare_capacity_mut()[..total];
+        let mut parts = Vec::with_capacity(b.len() + 1);
+        for i in 0..=b.len() {
+            let from = if i == 0 { 0 } else { pos[i - 1] };
+            let to = if i == b.len() { a.len() } else { pos[i] };
+            let (head, tail) = spare.split_at_mut(to - from + (i < b.len()) as usize);
+            parts.push((from, to, i, head));
+            spare = tail;
+        }
+        parts.into_par_iter().for_each(|(from, to, i, slot)| {
+            for (d, &s) in slot.iter_mut().zip(&a[from..to]) {
+                d.write(s);
+            }
+            if i < b.len() {
+                slot[to - from].write(b[i]);
+            }
+        });
     }
-    out.extend_from_slice(&a[from..]);
+    // SAFETY: the segments cover all `total` slots, and each wrote all of its own.
+    unsafe { out.set_len(total) };
     out
 }
 
