@@ -1,19 +1,19 @@
 //! The index: every file and folder of the indexed roots, held as columns (an entry is an index into each).
 //!
-//! - Names live in one buffer, `\n` name `\n` name ... `\n` (WTF-8, so every Windows name round-trips). A search
-//!   runs one SIMD scan over all of it instead of one call per name; `\n` never occurs in a Windows name, so it
-//!   anchors "starts with" / "ends with" / whole-name searches too.
-//! - Entries are only appended. A new or renamed file is a new entry and a deleted one is cleared from `alive`,
-//!   so name offsets grow with the id and a parent's id is always lower than its children's.
-//! - Folders carry the total size of everything below them (folder sizes, kept as files change).
+//! - Entries up to the *base* were laid out by a compaction: depth first, each folder's children by name. Their order
+//!   alone tells which folder holds what ([`Kids`]) and is their Path order, and each different name is kept once
+//!   ([`names`]). Entries after them, the *tail*, are only appended: a new or renamed file is a new entry and a
+//!   deleted one is cleared from `alive`, so a parent's id is always lower than its children's.
 //! - Names with letters that count as others in a search (`über` for `uber`) are kept a second time, the way they are
 //!   searched for ([`letters`]).
+//! - Folders carry the total size of everything below them (folder sizes, kept as files change).
 //! - Columns are as narrow as the values allow, for memory and scan speed: sizes in 4 bytes (the few from 4 GiB up
 //!   in a map), dates in 4 (seconds since 1970), attributes in 1 (their few distinct sets in a table).
-//! - `compact` (before saving) drops dead entries and lays the rest out in path order again.
+//! - `compact` drops dead entries and lays all the rest out as a new base.
 
 pub mod bits;
 pub mod letters;
+pub mod names;
 pub mod sort;
 pub mod store;
 
@@ -21,6 +21,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 pub use bits::Bits;
+pub use names::Names;
 pub use sort::Sorts;
 
 pub const NONE: u32 = u32::MAX;
@@ -46,6 +47,11 @@ pub fn secs(ft: u64) -> u32 {
 /// [`secs`] back as a FILETIME (0 stays 0: no date).
 pub fn filetime(s: u32) -> u64 {
     if s == 0 { 0 } else { EPOCH + s as u64 * 10_000_000 }
+}
+
+/// The first of those seconds that isn't before a FILETIME.
+pub fn secs_from(ft: u64) -> u64 {
+    if ft == 0 { 0 } else { ft.saturating_sub(EPOCH).div_ceil(10_000_000).max(1) }
 }
 
 /// Entries a full column gets room for at once: growing copies every column, and searches wait for it.
@@ -91,14 +97,109 @@ pub struct Root {
     pub pool: bool,
 }
 
+/// Which entries are in which folder.
+#[derive(Default)]
+struct Kids {
+    /// Per entry of the base: is anything of the base in it? That follows it, up to where its tree ends: `ends` has
+    /// where, for each entry with this bit, `rank` how many of them there are before each word of these bits.
+    holds: Bits,
+    rank: Vec<u32>,
+    ends: Vec<u32>,
+    /// Entries after the base are linked: `latest` has the last one added to each of them that is a folder, `adopted`
+    /// that for folders of the base, and `before` the one added to the same folder before each.
+    latest: Vec<u32>,
+    adopted: HashMap<u32, u32>,
+    before: Vec<u32>,
+}
+
+impl Kids {
+    /// For a base with these parents; None if it isn't laid out depth first.
+    fn laid_out(parent: &[u32]) -> Option<Kids> {
+        let n = parent.len();
+        let mut k = Kids { holds: Bits::new(n), ..Default::default() };
+        // The folders whose trees aren't complete yet, each with its place in `ends`.
+        let mut open: Vec<(u32, usize)> = Vec::new();
+        for (e, &p) in parent.iter().enumerate() {
+            while let Some(&(_, at)) = open.last().filter(|o| o.0 != p) {
+                k.ends[at] = e as u32;
+                open.pop();
+            }
+            if p != NONE && open.is_empty() {
+                return None;
+            }
+            if parent.get(e + 1) == Some(&(e as u32)) {
+                k.holds.set(e);
+                open.push((e as u32, k.ends.len()));
+                k.ends.push(n as u32);
+            }
+        }
+        let mut count = 0;
+        for w in k.holds.words() {
+            k.rank.push(count);
+            count += w.count_ones();
+        }
+        k.ends.shrink_to_fit();
+        Some(k)
+    }
+
+    /// Where the tree of entry `e` of the base ends (at the next entry, if nothing is in it).
+    #[inline]
+    fn end(&self, e: u32) -> u32 {
+        let (w, bit) = (self.holds.words()[e as usize / 64], e % 64);
+        if w >> bit & 1 == 0 {
+            return e + 1;
+        }
+        self.ends[(self.rank[e as usize / 64] + (w & ((1 << bit) - 1)).count_ones()) as usize]
+    }
+
+    /// The last entry added to folder `p` after the base.
+    fn last(&self, p: u32, base: u32) -> u32 {
+        match p.checked_sub(base) {
+            Some(i) => self.latest[i as usize],
+            None => self.adopted.get(&p).copied().unwrap_or(NONE),
+        }
+    }
+
+    /// Links entry `e` (after the base) into its folder.
+    fn link(&mut self, e: u32, p: u32, base: u32) {
+        if p == NONE {
+            return;
+        }
+        self.before[(e - base) as usize] = self.last(p, base);
+        match p.checked_sub(base) {
+            Some(i) => self.latest[i as usize] = e,
+            None => _ = self.adopted.insert(p, e),
+        }
+    }
+
+    /// Takes the entries that aren't `alive` out of folder `p`'s list, which would only get longer in a folder where
+    /// files come and go. (The dead of the base are passed over until the next compaction.)
+    fn prune(&mut self, p: u32, base: u32, alive: &Bits) {
+        let (mut e, mut latest, mut kept) = (self.last(p, base), NONE, NONE);
+        while e != NONE {
+            let next = std::mem::replace(&mut self.before[(e - base) as usize], NONE);
+            if alive.get(e as usize) {
+                match kept {
+                    NONE => latest = e,
+                    k => self.before[(k - base) as usize] = e,
+                }
+                kept = e;
+            }
+            e = next;
+        }
+        match p.checked_sub(base) {
+            Some(i) => self.latest[i as usize] = latest,
+            None if latest == NONE => _ = self.adopted.remove(&p),
+            None => _ = self.adopted.insert(p, latest),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Index {
-    pub names: Vec<u8>,
-    pub name_off: Vec<u32>,
-    pub plain: letters::Plain,
+    pub names: Names,
     pub parent: Vec<u32>,
-    pub first_child: Vec<u32>,
-    pub next_sibling: Vec<u32>,
+    kids: Kids,
     /// Sizes below 4 GiB; [`BIG`] for the few from there up, which are in `big` (see [`Index::size`]).
     sizes: Vec<u32>,
     big: HashMap<u32, u64>,
@@ -122,7 +223,7 @@ pub struct Index {
 
 impl Index {
     pub fn new() -> Index {
-        Index { names: vec![b'\n'], ..Default::default() }
+        Index::default()
     }
 
     pub fn len(&self) -> usize {
@@ -133,16 +234,9 @@ impl Index {
         self.parent.is_empty()
     }
 
-    /// Start of entry `e`'s name; for `e == len()`, the end of the buffer (where a next name would start).
-    #[inline]
-    pub fn off(&self, e: usize) -> usize {
-        if e < self.name_off.len() { self.name_off[e] as usize } else { self.names.len() }
-    }
-
     #[inline]
     pub fn name(&self, e: u32) -> &[u8] {
-        let e = e as usize;
-        &self.names[self.off(e)..self.off(e + 1) - 1]
+        self.names.get(e as usize)
     }
 
     #[inline]
@@ -179,6 +273,23 @@ impl Index {
         }
     }
 
+    /// The entries with a size in `lo..=hi`.
+    pub fn with_size(&self, lo: u64, hi: u64) -> Bits {
+        let (from, to) = (lo.min(BIG as u64) as u32, hi.min(BIG as u64) as u32);
+        let mut b = Bits::of(&self.sizes, |s| s >= from && s <= to);
+        self.big.iter().for_each(|(&e, s)| b.put(e as usize, (lo..=hi).contains(s)));
+        b
+    }
+
+    /// The entries whose attributes pass `f`.
+    pub fn with_attr(&self, f: impl Fn(u32) -> bool) -> Bits {
+        let mut pass = [false; 256];
+        pass.iter_mut().zip(&self.attr_sets).for_each(|(p, &a)| *p = f(a));
+        let mut b = Bits::of(&self.attr_ix, |i| pass[i as usize]);
+        self.attr_odd.iter().for_each(|(&e, &a)| b.put(e as usize, f(a)));
+        b
+    }
+
     fn set_attr(&mut self, e: u32, a: u32) {
         if self.attr_ix[e as usize] == ODD {
             self.attr_odd.remove(&e);
@@ -213,43 +324,28 @@ impl Index {
         Meta { size: self.size(e), mtime: filetime(self.mtime[i]), ctime: filetime(self.ctime[i]), attr: self.attr(e) }
     }
 
-    /// The entry whose name holds byte `pos` of `names` (a `\n` belongs to the name after it).
-    pub fn entry_at(&self, pos: usize) -> u32 {
-        (self.name_off.partition_point(|&o| o as usize <= pos) as u32).saturating_sub(1)
-    }
-
     /// Room for more entries without letting every column double at once: doubling them all would commit hundreds
     /// of megabytes for a handful of new files. (A loaded index has room already.)
-    fn grow(&mut self, names: usize) {
+    fn grow(&mut self) {
         let n = self.parent.len();
         if self.parent.capacity() == n {
             let more = room(n);
-            self.name_off.reserve_exact(more);
-            self.parent.reserve_exact(more);
-            self.first_child.reserve_exact(more);
-            self.next_sibling.reserve_exact(more);
+            for v in [&mut self.parent, &mut self.sizes, &mut self.mtime, &mut self.ctime] {
+                v.reserve_exact(more);
+            }
             self.attr_ix.reserve_exact(more);
-            self.sizes.reserve_exact(more);
-            self.mtime.reserve_exact(more);
-            self.ctime.reserve_exact(more);
-        }
-        if self.names.capacity() - self.names.len() < names {
-            self.names.reserve_exact(name_room(self.names.len()).max(names));
         }
     }
 
     /// Appends an entry without updating folder sizes (bulk builds call [`Index::finish_folder_sizes`]).
     pub fn push_raw(&mut self, parent: u32, name: &[u8], meta: Meta) -> u32 {
-        debug_assert!(!name.contains(&b'\n'));
-        self.grow(name.len() + 1);
+        self.grow();
         let e = self.parent.len() as u32;
-        self.name_off.push(self.names.len() as u32);
-        self.names.extend_from_slice(name);
-        self.names.push(b'\n');
-        self.plain.push(e, name);
+        self.names.push(name);
         self.parent.push(parent);
-        self.first_child.push(NONE);
-        self.next_sibling.push(NONE);
+        self.kids.latest.push(NONE);
+        self.kids.before.push(NONE);
+        self.kids.link(e, parent, self.names.base() as u32);
         self.sizes.push(0);
         self.mtime.push(secs(meta.mtime));
         self.ctime.push(secs(meta.ctime));
@@ -261,11 +357,6 @@ impl Index {
         self.alive.resize(e as usize + 1);
         self.alive.set(e as usize);
         self.live += 1;
-        if parent != NONE {
-            let p = parent as usize;
-            self.next_sibling[e as usize] = self.first_child[p];
-            self.first_child[p] = e;
-        }
         self.changes += 1;
         e
     }
@@ -331,50 +422,28 @@ impl Index {
         self.kill_all(&[e]);
     }
 
-    /// Removes entries with everything below them, those of one folder together: taking each out of its folder's
-    /// list by itself would walk that list once per entry (seconds under the write lock when a folder with 100,000
-    /// files is emptied).
+    /// Removes entries with everything below them.
     pub fn kill_all(&mut self, gone: &[u32]) {
-        let mut gone: Vec<u32> = gone.iter().copied().filter(|&e| self.is_alive(e)).collect();
-        gone.sort_unstable_by_key(|&e| self.parent[e as usize]);
-        let mut rest = &gone[..];
-        while let Some(&first) = rest.first() {
-            let p = self.parent[first as usize];
-            let (group, others) = rest.split_at(rest.partition_point(|&e| self.parent[e as usize] == p));
-            rest = others;
-            let mut freed = 0;
-            for &e in group {
-                // (Already gone with a folder above it, removed in an earlier group.)
-                if self.is_alive(e) {
-                    freed += self.size(e) as i64;
-                    let below = self.below(e);
-                    self.bury(&below);
+        let base = self.names.base() as u32;
+        let mut folders = Vec::new();
+        for &e in gone {
+            // (Already gone with a folder above it, removed before.)
+            if self.is_alive(e) {
+                let (p, freed) = (self.parent[e as usize], self.size(e) as i64);
+                let below = self.below(e);
+                self.bury(&below);
+                if freed != 0 {
+                    self.add_to_ancestors(p, -freed);
+                }
+                if e >= base && p != NONE {
+                    folders.push(p);
                 }
             }
-            if p == NONE {
-                continue;
-            }
-            // The folder's list again, with those still alive.
-            let (mut c, mut last) = (self.first_child[p as usize], NONE);
-            self.first_child[p as usize] = NONE;
-            while c != NONE {
-                let next = self.next_sibling[c as usize];
-                if self.is_alive(c) {
-                    if last == NONE {
-                        self.first_child[p as usize] = c;
-                    } else {
-                        self.next_sibling[last as usize] = c;
-                    }
-                    last = c;
-                }
-                c = next;
-            }
-            if last != NONE {
-                self.next_sibling[last as usize] = NONE;
-            }
-            if freed != 0 {
-                self.add_to_ancestors(p, -freed);
-            }
+        }
+        folders.sort_unstable();
+        folders.dedup();
+        for p in folders {
+            self.kids.prune(p, base, &self.alive);
         }
         self.changes += 1;
     }
@@ -396,8 +465,7 @@ impl Index {
         self.append(part);
         self.roots.pop();
         self.parent[e as usize] = parent;
-        self.next_sibling[e as usize] = self.first_child[parent as usize];
-        self.first_child[parent as usize] = e;
+        self.kids.link(e, parent, self.names.base() as u32);
         let s = self.size(e);
         if s != 0 {
             self.add_to_ancestors(parent, s as i64);
@@ -405,7 +473,7 @@ impl Index {
     }
 
     /// Marks entries dead: a whole tree from [`Index::below`], found beforehand so that searches wait only for this.
-    /// Its folder's list and sizes must be put right by the caller; a root has neither.
+    /// The sizes of the folders above must be put right by the caller; a root has none.
     pub fn bury(&mut self, tree: &[u32]) {
         for &e in tree {
             if self.alive.get(e as usize) {
@@ -420,60 +488,83 @@ impl Index {
     /// rather than keeping searches waiting for millions of single additions.
     pub fn append(&mut self, part: Index) {
         let n = part.len();
-        let base = self.len() as u32;
-        // The part's leading '\n' is this buffer's last one.
-        let shift = self.names.len() as u32 - 1;
+        let from = self.len() as u32;
         if self.parent.capacity() - self.len() < n {
             let more = n + room(self.len() + n);
-            for v in [&mut self.name_off, &mut self.parent, &mut self.first_child, &mut self.next_sibling, &mut self.sizes, &mut self.mtime, &mut self.ctime] {
+            for v in [&mut self.parent, &mut self.sizes, &mut self.mtime, &mut self.ctime] {
                 v.reserve_exact(more);
             }
             self.attr_ix.reserve_exact(more);
         }
-        let len = self.names.len() + part.names.len() - 1;
-        if self.names.capacity() < len {
-            self.names.reserve_exact(part.names.len() - 1 + name_room(len));
-        }
-        self.names.extend_from_slice(&part.names[1..]);
-        self.name_off.extend(part.name_off.iter().map(|&o| o + shift));
-        self.plain.append(&part.plain, base);
-        let id = |e: &u32| if *e == NONE { NONE } else { *e + base };
+        self.names.append(&part.names); // (never compacted: all its entries are linked)
+        let id = |e: &u32| if *e == NONE { NONE } else { *e + from };
         self.parent.extend(part.parent.iter().map(id));
-        self.first_child.extend(part.first_child.iter().map(id));
-        self.next_sibling.extend(part.next_sibling.iter().map(id));
+        self.kids.latest.extend(part.kids.latest.iter().map(id));
+        self.kids.before.extend(part.kids.before.iter().map(id));
         self.sizes.extend_from_slice(&part.sizes);
-        self.big.extend(part.big.iter().map(|(&e, &v)| (e + base, v)));
+        self.big.extend(part.big.iter().map(|(&e, &v)| (e + from, v)));
         self.mtime.extend_from_slice(&part.mtime);
         self.ctime.extend_from_slice(&part.ctime);
         // Its attribute sets under this index's numbers; an entry with one that has none here is set on its own.
         let sets: Vec<u8> = part.attr_sets.iter().map(|&a| self.attr_set(a)).collect();
-        for (e, &i) in (base..).zip(&part.attr_ix) {
+        for (e, &i) in (from..).zip(&part.attr_ix) {
             let i = if i == ODD { ODD } else { sets[i as usize] };
             self.attr_ix.push(i);
             if i == ODD {
                 self.attr_ix[e as usize] = 0;
-                self.set_attr(e, part.attr(e - base));
+                self.set_attr(e, part.attr(e - from));
             }
         }
         self.alive.resize(self.len());
         for e in part.alive.iter() {
-            self.alive.set(e + base as usize);
+            self.alive.set(e + from as usize);
         }
         self.live += part.live;
-        self.roots.extend(part.roots.into_iter().map(|r| Root { entry: r.entry + base, ..r }));
+        self.roots.extend(part.roots.into_iter().map(|r| Root { entry: r.entry + from, ..r }));
         self.changes += 1;
     }
 
+    /// What is in folder `e` (live entries).
     pub fn children(&self, e: u32) -> impl Iterator<Item = u32> + '_ {
-        let mut c = self.first_child[e as usize];
-        std::iter::from_fn(move || {
-            if c == NONE {
-                return None;
+        let base = self.names.base() as u32;
+        let (mut c, end) = if e < base { (e + 1, self.kids.end(e)) } else { (0, 0) };
+        let laid_out = std::iter::from_fn(move || {
+            let this = (c < end).then_some(c)?;
+            c = self.kids.end(this);
+            Some(this)
+        });
+        let mut added = self.kids.last(e, base);
+        let linked = std::iter::from_fn(move || {
+            let this = (added != NONE).then_some(added)?;
+            added = self.kids.before[(this - base) as usize];
+            Some(this)
+        });
+        laid_out.chain(linked).filter(|&c| self.is_alive(c))
+    }
+
+    /// Is anything in folder `e`? (If something is, it is mostly the next entry.)
+    pub fn has_children(&self, e: u32) -> bool {
+        let next = e + 1;
+        (self.parent.get(next as usize) == Some(&e) && self.is_alive(next)) || self.children(e).next().is_some()
+    }
+
+    /// Marks in `out` everything below the entries in `tops` (dead entries as well).
+    pub fn mark_below(&self, tops: &Bits, out: &mut Bits) {
+        let base = self.names.base();
+        let mut to = 0;
+        for e in tops.iter_in(0..base) {
+            // (What is in a folder already marked is marked.)
+            if e >= to {
+                to = self.kids.end(e as u32) as usize;
+                out.set_range(e + 1, to);
             }
-            let r = c;
-            c = self.next_sibling[c as usize];
-            Some(r)
-        })
+        }
+        for e in base..self.len() {
+            let p = self.parent[e] as usize;
+            if self.parent[e] != NONE && (out.get(p) || tops.get(p)) {
+                out.set(e);
+            }
+        }
     }
 
     /// The child of `parent` with this name: spelled the same if there is one (a case-sensitive folder can hold
@@ -583,9 +674,10 @@ impl Index {
         e
     }
 
-    /// Are enough entries dead (over a tenth) that a [`Index::compacted`] copy is worth making?
+    /// Is a [`Index::compacted`] copy worth making: is over a tenth dead, or a twentieth new since the last?
     pub fn wasteful(&self) -> bool {
-        self.live + self.len() / 10 < self.len()
+        let n = self.len();
+        self.live + n / 10 < n || self.names.base() + n / 20 + 4096 < n
     }
 
     /// [`Index::compacted`] in place.
@@ -593,68 +685,58 @@ impl Index {
         *self = self.compacted();
     }
 
-    /// A copy without the dead entries, the rest in path order (each folder's children by name), with every id
-    /// new: results from before are void (another `epoch`). It carries over each sort order that is clean.
+    /// A copy without the dead entries, the rest laid out as a base, with every id new: results from before are void
+    /// (another `epoch`). It carries over each sort order that is clean.
     pub fn compacted(&self) -> Index {
-        let mut out = Index::new();
-        // Room for what is kept, not for all there is: after a drive was read again, half of it is the old copy.
-        let names: usize = self.alive.iter().map(|e| self.off(e + 1) - self.off(e)).sum();
-        out.names.reserve_exact(names + name_room(names));
-        let n = self.live + room(self.live);
-        for v in [&mut out.name_off, &mut out.parent, &mut out.first_child, &mut out.next_sibling, &mut out.sizes, &mut out.mtime, &mut out.ctime] {
-            v.reserve_exact(n);
-        }
-        out.attr_ix.reserve_exact(n);
-        let mut roots: Vec<Root> = self.roots.iter().filter(|r| self.alive.get(r.entry as usize)).cloned().collect();
-        // In path order like everything below them: the copy's Path order is its ids (`Sorts::path_ordered`).
-        roots.sort_by(|a, b| cmp_name(self.name(a.entry), self.name(b.entry)));
-        // Old id to new id, to carry the sort orders over (their order doesn't change, only the numbers).
+        let order = sort::path_order(self);
+        let n = order.len();
+        // Old id to new id.
         let mut map = vec![NONE; self.len()];
-        let mut kids: Vec<u32> = Vec::new();
-        for root in &mut roots {
-            // Depth-first, children sorted by name; the stack holds (old id, new parent).
-            let mut stack = vec![(root.entry, NONE)];
-            while let Some((old, new_parent)) = stack.pop() {
-                let o = old as usize;
-                let e = out.push_raw(new_parent, self.name(old), self.meta(old));
-                map[o] = e;
-                out.set_size(e, self.size(old));
-                if new_parent == NONE {
-                    root.entry = e;
-                }
-                kids.clear();
-                kids.extend(self.children(old));
-                // Reverse name order onto the stack, so the smallest name is pushed (and numbered) next.
-                kids.sort_unstable_by(|&a, &b| cmp_name(self.name(b), self.name(a)));
-                stack.extend(kids.iter().map(|&k| (k, e)));
-            }
+        order.iter().zip(0..).for_each(|(&old, new)| map[old as usize] = new);
+        fn column<T: Copy>(order: &[u32], of: &[T]) -> Vec<T> {
+            let mut v = Vec::with_capacity(order.len() + room(order.len()));
+            v.extend(order.iter().map(|&e| of[e as usize]));
+            v
         }
-        // push_raw prepends to child lists, which left each list in reverse path order: rebuild them in order.
-        out.first_child.fill(NONE);
-        out.next_sibling.fill(NONE);
-        for e in (0..out.len()).rev() {
-            let p = out.parent[e];
-            if p != NONE {
-                out.next_sibling[e] = out.first_child[p as usize];
-                out.first_child[p as usize] = e as u32;
-            }
-        }
-        out.roots = roots;
-        out.changes = self.changes + 1;
-        out.epoch = self.epoch + 1;
-        let n = out.len();
-        let mut kept = Vec::new();
-        for key in [sort::SortKey::Name, sort::SortKey::Size, sort::SortKey::Mtime] {
-            // A clean order stays sorted under the new numbers (but for ties, which go by id); one with new or
-            // changed entries is built again.
+        let mut parent = column(&order, &self.parent);
+        parent.iter_mut().filter(|p| **p != NONE).for_each(|p| *p = map[*p as usize]);
+        let attr_ix = column(&order, &self.attr_ix);
+        let moved = |e: u32| map[e as usize];
+        // By name, for the names (and their order): the order there is with what came since put in its place.
+        let by_name = sort::fold(self, sort::SortKey::Name).unwrap_or_else(|| sort::build(self, &[sort::SortKey::Name]).remove(0).1);
+        let mut by_name: Vec<(u32, u32)> = by_name.ids.iter().map(|e| (moved(e), e)).filter(|e| e.0 != NONE).collect();
+        let names = Names::laid_out(&mut by_name, |old| self.name(old));
+        drop(by_name);
+        let mut roots: Vec<Root> = self.roots.iter().filter(|r| self.is_alive(r.entry)).map(|r| Root { entry: moved(r.entry), ..r.clone() }).collect();
+        roots.sort_by_key(|r| r.entry);
+        let mut out = Index {
+            kids: Kids::laid_out(&parent).expect("laid out depth first"),
+            sizes: column(&order, &self.sizes),
+            big: self.big.iter().filter(|b| moved(*b.0) != NONE).map(|(&e, &v)| (moved(e), v)).collect(),
+            mtime: column(&order, &self.mtime),
+            ctime: column(&order, &self.ctime),
+            attr_ix,
+            attr_sets: self.attr_sets.clone(),
+            attr_find: self.attr_find.clone(),
+            attr_odd: self.attr_odd.iter().filter(|a| moved(*a.0) != NONE).map(|(&e, &v)| (moved(e), v)).collect(),
+            alive: Bits::ones(n),
+            live: n,
+            sorts: Sorts::laid_out(&names),
+            changes: self.changes + 1,
+            epoch: self.epoch + 1,
+            names,
+            parent,
+            roots,
+        };
+        // The other orders stay sorted under the new numbers (but for ties, which go by id), if they are clean; one with
+        // new or changed entries is built again.
+        for key in [sort::SortKey::Size, sort::SortKey::Mtime] {
             if let Some(o) = self.sorts.get(key).filter(|o| o.upto as usize == self.len() && !o.stale.any()) {
-                let mut ids: Vec<u32> = o.ids.iter().map(|e| map[e as usize]).filter(|&e| e != NONE).collect();
+                let mut ids: Vec<u32> = o.ids.iter().map(moved).filter(|&e| e != NONE).collect();
                 sort::fix_ties(&out, &mut ids, key);
-                kept.push((key, sort::Order::new(ids, n)));
+                out.sorts.install(vec![(key, sort::Order::new(ids, n))]);
             }
         }
-        out.sorts = Sorts::path_ordered(n);
-        out.sorts.install(kept);
         out
     }
 }
@@ -671,6 +753,11 @@ fn eq_name(a: &[u8], b: &[u8]) -> bool {
 
 /// Name order: case-insensitive, then exact bytes, so equal names still have a fixed order.
 pub fn cmp_name(a: &[u8], b: &[u8]) -> Ordering {
+    cmp_nocase(a, b).then_with(|| a.cmp(b))
+}
+
+/// [`cmp_name`] with names that only differ in case as equals.
+pub fn cmp_nocase(a: &[u8], b: &[u8]) -> Ordering {
     let n = a.len().min(b.len());
     for i in 0..n {
         let (x, y) = (a[i].to_ascii_lowercase(), b[i].to_ascii_lowercase());
@@ -678,7 +765,7 @@ pub fn cmp_name(a: &[u8], b: &[u8]) -> Ordering {
             return x.cmp(&y);
         }
     }
-    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+    a.len().cmp(&b.len())
 }
 
 /// UTF-16 (possibly with unpaired surrogates) to WTF-8, appended. A newline becomes U+FFFD: Linux can put one in a
@@ -804,8 +891,6 @@ pub(crate) mod tests {
         assert_eq!(x.size(x.lookup("C:").unwrap()), 1000);
         assert!(x.lookup(r"C:\Windows").is_none());
         assert_eq!(x.live, 6);
-        assert_eq!(x.entry_at(0), 0);
-        assert_eq!(x.entry_at(x.name_off[3] as usize + 2), 3);
 
         x.compact();
         assert_eq!(x.len(), 6);
@@ -876,8 +961,7 @@ pub(crate) mod tests {
         assert_eq!((x.size(a), x.attr(a), x.mtime[a as usize]), (6 << 30, 0x2021, 1_700_000_000));
         assert_eq!(x.size(x.lookup("H:").unwrap()), (6 << 30) + 7);
         assert_eq!(x.live, 10 + live);
-        assert_eq!(x.name_off.len(), x.len());
-        assert_eq!(x.entry_at(x.off(a as usize) + 1), a);
+        assert_eq!(x.names.len(), x.len());
         // Read again: the old copy is buried, the new one joins, and a compacted index has one of each.
         let old = x.below(x.lookup("H:").unwrap());
         assert_eq!(old.len(), 4);
@@ -893,7 +977,7 @@ pub(crate) mod tests {
         let dropped = x.push(0, &vec![b'x'; 10 << 20], meta_file(1, 1));
         x.kill(dropped);
         x.compact();
-        assert!(x.names.capacity() < 1 << 20, "{}", x.names.capacity());
+        assert!(x.names.uniq.bytes.capacity() < 1 << 20, "{}", x.names.uniq.bytes.capacity());
         let order: Vec<&str> = x.roots.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(order, ["C:", "D:", "H:"]);
         let paths: Vec<String> = (0..x.len() as u32).map(|e| x.path(e)).collect();
@@ -930,6 +1014,11 @@ pub(crate) mod tests {
         assert_eq!(filetime(secs(ft + 9_999_999)), ft);
         assert_eq!((secs(0), secs(EPOCH - 1), filetime(0)), (0, 0, 0)); // no date
         assert_eq!(secs(u64::MAX), u32::MAX);
+        for t in [0, 1, EPOCH - 1, EPOCH, EPOCH + 1, EPOCH + 10_000_000, EPOCH + 10_000_001, ft, ft + 1, ft - 1, u64::MAX] {
+            let from = secs_from(t);
+            assert!(from > u32::MAX as u64 || filetime(from as u32) >= t, "{t}");
+            assert!(from == 0 || filetime((from - 1).min(u32::MAX as u64) as u32) < t, "{t}");
+        }
         let mut x = sample();
         let np = x.lookup(r"C:\Windows\System32\notepad.exe").unwrap();
         x.set_meta(np, Meta { mtime: ft + 5, ctime: ft, ..meta_file(200, 0) });

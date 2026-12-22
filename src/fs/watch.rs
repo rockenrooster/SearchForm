@@ -19,7 +19,8 @@ use super::scan::long_path;
 pub enum Change {
     /// The watch is on (again): what happened before it isn't seen.
     Started,
-    /// These folders' contents changed, and these items were made or renamed into their name (full paths).
+    /// These folders' contents changed, and these items were made or moved into their name (full paths; Windows doesn't
+    /// tell the two apart here).
     Folders(Vec<String>, Vec<String>),
     /// Changes were lost: list the whole root again.
     Overflow,

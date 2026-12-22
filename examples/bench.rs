@@ -3,7 +3,8 @@
 //!
 //!   cargo run --release --example bench -- [runs] [query ...]
 //!
-//! Everything is found as the instance "1.5a" (or the default instance), SearchForm as "SearchForm".
+//! Everything is found as the instance "1.5a" (or the default instance), SearchForm as "SearchForm" (with
+//! `SEARCHFORM_PID`: the one with this process id, a test instance).
 
 use std::time::{Duration, Instant};
 
@@ -35,7 +36,9 @@ fn main() {
     }
     let client = Client::new();
     let everything = everything::everything();
-    let searchform = everything::find("EVERYTHING_TASKBAR_NOTIFICATION_(SearchForm)");
+    let class = "EVERYTHING_TASKBAR_NOTIFICATION_(SearchForm)";
+    let pid = std::env::var("SEARCHFORM_PID").ok().and_then(|p| p.parse().ok());
+    let searchform = pid.map_or_else(|| everything::find(class), |p| everything::find_in(class, p));
     println!("Everything: {}   SearchForm: {}   ({runs} runs each, first 100 results, sorted by name)\n", everything.is_some(), searchform.is_some());
     println!("{:<26} {:>12} {:>10} {:>10}   {:>12} {:>10} {:>10}   {:>7}", "query", "Everything", "median", "p90", "SearchForm", "median", "p90", "speedup");
     let stats = |v: &mut Vec<Duration>| {

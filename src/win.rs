@@ -28,13 +28,13 @@ pub fn data_dir() -> PathBuf {
     std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("SearchForm")
 }
 
-/// The index database's folder: `%LOCALAPPDATA%\SearchForm` (machine-specific, not roamed).
 /// Part of the instance's names (its mutex, its window class): nothing for the real one, its data folder for a test
 /// instance, which can so run beside an installed SearchForm.
 pub fn instance() -> String {
     std::env::var("SEARCHFORM_DATA").map(|d| format!(".{}", d.replace(['\\', '/', ':'], "_"))).unwrap_or_default()
 }
 
+/// The index database's folder: `%LOCALAPPDATA%\SearchForm` (machine-specific, not roamed).
 pub fn cache_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("SEARCHFORM_DATA") {
         return PathBuf::from(d);
@@ -94,6 +94,13 @@ pub fn background_thread() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
     // SAFETY: the pseudo-handle of the calling thread.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+}
+
+/// Undoes [`background_thread`]: someone waits for what this thread does now.
+pub fn foreground_thread() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END};
+    // SAFETY: the pseudo-handle of the calling thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
 }
 
 /// Two low-priority threads for background parallel work (keeping sort orders, parsing an MFT), so it never

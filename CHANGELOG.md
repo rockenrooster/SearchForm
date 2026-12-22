@@ -2,6 +2,32 @@
 
 Each release's notes; the release workflow copies a version's section onto its GitHub release.
 
+## 0.1.0.4
+
+- The index takes a third less memory (250 MB less for 11.7 million files and folders) and a third less disk space
+  (`index.db`: 370 MB instead of 530): each different name is stored once, and only one in four is different.
+- Most searches take about half as long; paths from a drive on (`startwith:c:\windows\sys`), `dupe:` over everything
+  and sorting by extension take a fifth or less.
+- On DrivePool pools: whenever DrivePool put the first file of a folder on another of its disks, SearchForm read that
+  whole folder again, with everything below it. With many files moving that was millions of entries an hour. Now it
+  only looks at what is new: side by side for five minutes on a busy pool, 4% of one core instead of 18%.
+- When a drive has to be read again at a start (its change journal no longer reaches back to the last time), a pool is
+  read once, not once for each of its disks, and with less memory for that moment.
+- The index is saved when Windows shuts down, so that the next start has less to catch up on, and with the fast
+  indexing service otherwise once a day instead of every two hours: gigabytes less written to your disk every day.
+
+New:
+- F2 (or *Rename* in the right-click menu) renames the selected file or folder in the list.
+- Folders never to index can be given by name: `node_modules` in *Tools > Options* leaves out every folder called so.
+  *Exclude this folder from the index* in a folder's right-click menu adds that one.
+- *Which pool disk is it on?* in the right-click menu of anything in a DrivePool pool.
+- "Search here with SearchForm" in Explorer's right-click menu of folders and drives, if you turn it on in
+  *Tools > Options* (`SearchForm.exe --in <folder>` does the same).
+
+Also fixed:
+- Sorted by extension, `.JPG` and `.jpg` files are together, in order of their names.
+- If Windows refuses to delete or rename something (no access, a path too long), SearchForm says so.
+
 ## 0.1.0.3
 
 - Updating from 0.1.0.0 or 0.1.0.1 works while SearchForm sits in the tray: Setup waits until it has saved its index

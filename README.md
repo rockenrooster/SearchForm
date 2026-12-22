@@ -26,8 +26,9 @@ What it adds:
 - **StableBit DrivePool pools, done properly.** A pool is found by itself, read through its member disks (10 times
   faster than listing the pool itself) and kept current through the members' change journals, which the pool itself
   doesn't have. A file DrivePool keeps on two disks shows once, under the pool's drive letter.
-- **Faster searches.** One SIMD scan over all names at once, on every core, instead of a call per name; presorted
-  results; later terms of an AND checked only against what the first term found. On the PC it was built on (11.2
+- **Faster searches.** Each different name is stored once (only one in four is) and all of them are searched in one
+  SIMD scan, on every core, instead of a call per name; presorted results; later terms of an AND checked only against
+  what the first term found, and a folder's path walked down from its drive. On the PC it was built on (11.2
   million files and folders, Ryzen 9 5950X), the same 16 searches through the same IPC took **197 ms in SearchForm
   and 585 ms in Everything 1.5a** (3 times faster, faster in 15 of the 16; table below).
 - **No administrator rights needed.** Without them, the first index lists folders (minutes on a big system drive,
@@ -82,6 +83,7 @@ The toggles next to the search box (and *Search* menu) set Match case (Ctrl+I), 
 | Enter / double-click | Open |
 | Ctrl+Enter | Open the folder, with the file selected |
 | Ctrl+C / Ctrl+Shift+C | Copy the files / copy their full paths |
+| F2 | Rename |
 | Delete | Move to the Recycle Bin (Windows asks first if its Recycle Bin is set to) |
 | Alt+Enter | Properties |
 | Right-click | Explorer's context menu, with SearchForm's own items on top |
@@ -89,6 +91,10 @@ The toggles next to the search box (and *Search* menu) set Match case (Ctrl+I), 
 | Ctrl+S | Export the results (Everything File List `.efu`, CSV, or full paths) |
 | Ctrl+D | Bookmark the search; *Bookmarks* lists them |
 | Esc | Clear the search; again to hide the window |
+
+*Tools > Options* has the folders never to index: paths, or just a name (`node_modules`, `.git`) for all folders called
+so; a right-click on a folder in the results adds it there. It also puts "Search here with SearchForm" in Explorer's
+right-click menu of folders and drives.
 
 ## StableBit DrivePool
 
@@ -102,7 +108,8 @@ its folders goes through DrivePool's driver. Its files really live on the member
    present on several disks become one, a file DrivePool duplicates shows once (the newest copy), DrivePool's own
    `.covefs` folder doesn't show;
 3. follows each member's change journal and lists changed folders again through the pool, so what you see is always
-   the pool's view, under its drive letter.
+   the pool's view, under its drive letter;
+4. tells which of the disks a file is really on (right-click, *Which pool disk is it on?*).
 
 On the PC this was built on, the 7.1-million-entry pool `D:` is read in 14 seconds through its members' MFTs (with
 the service), in about 25 seconds by listing its members' folders (without it) and in 137-160 seconds by listing the
@@ -142,6 +149,9 @@ is, SearchForm keeps its own current every two seconds while you search and sort
 little changed, up to about 30 ms while a drive keeps changing). Run it yourself with both programs open:
 `cargo run --release --example bench`.
 
+The table is from SearchForm 0.1.0.0. Since 0.1.0.4, which stores each different name once, most of these searches take
+about half as long.
+
 ## Files and uninstalling
 
 - The installer puts SearchForm in `%LOCALAPPDATA%\Programs\SearchForm`; the service (if chosen) in
@@ -149,16 +159,18 @@ little changed, up to about 30 ms while a drive keeps changing). Run it yourself
   settings stay).
 - `%APPDATA%\SearchForm\settings.ini`: options, history and bookmarks, plain text. `searchform.log` beside it.
 - `%LOCALAPPDATA%\SearchForm\index.db`: the saved index with each drive's journal position, so a start is one read
-  (about 45 bytes per file and folder: 520 MB for 11.6 million, unpacked in a quarter of a second) plus whatever
-  changed meanwhile.
+  (about 32 bytes per file and folder: 370 MB for 11.7 million, loaded in about a second) plus whatever changed
+  meanwhile. It is saved when SearchForm exits, when Windows shuts down and once a day (every two hours without the
+  service, which can read the drives again in seconds).
 
 <details>
 <summary><b>How it stays out of the way</b></summary>
 
 - In the tray it runs at idle CPU priority with background I/O and memory priority (programs it opens start at normal
   priority); while its window is on screen, at normal priority, so searching stays instant under load.
-- The index is about 65 bytes per file and folder in memory (11.6 million: about 750 MB; Everything 1.5a uses about
-  1 GB for the same drives): sizes and dates in 4 bytes, attributes in 1, each sort order in 3.
+- The index is about 42 bytes per file and folder in memory (11.7 million: about 490 MB; Everything 1.5a used about
+  1 GB for the same drives): each different name once, sizes and dates in 4 bytes, attributes in 1, each sort order
+  in 3. What a folder holds follows it, so that takes next to nothing.
 - One thread changes the index; searches run in parallel on every core and never wait for a scan.
 - Changes are read from the drives' USN change journals (the unprivileged read any user may do) and the changed
   folders listed again, in batches; drives without a journal (FAT, exFAT, ReFS, network shares, folders you add) are
@@ -188,6 +200,7 @@ profiles, `WindowsApps`) aren't indexed.
 | | |
 |---|---|
 | `--search <text>` / `-s <text>` | Open with this search |
+| `--in <folder>` | Open with a search in this folder |
 | `--autostart` | Start in the tray (the start-up entry uses it) |
 | `--quit` | Ask the running SearchForm to exit (and wait) |
 | `--diag [file]` | Write what SearchForm sees (volumes, pools, plan, saved index) to a text file |

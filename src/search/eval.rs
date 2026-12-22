@@ -2,9 +2,10 @@
 //!
 //! A search is first compiled (needles, regexes), then evaluated:
 //! - Over all entries at once, in parallel chunks of 64-aligned entries (no two threads share a result word):
-//!   - names: one SIMD scan of the names buffer per needle ([`Needle`]); a match is mapped to its entry and the
-//!     scan jumps to the next name. Regexes use the regex crate over the same buffer. The few names with letters
-//!     that count as others (`letters`) are matched the way those are searched for.
+//!   - names: one SIMD scan per needle ([`Needle`]) over every different name (`index::names`); a match marks its
+//!     name, the scan jumps to the next, and then the entries with the marked names are found. Regexes use the regex
+//!     crate over the same bytes. The few names with letters that count as others (`letters`) are matched the way those
+//!     are searched for.
 //!   - paths: a text `a\b\c` is "a name ending in a, in it b, in that one starting with c": a scan per part, joined
 //!     through parent links, then everything below a hit is marked. No paths are built. Wildcards go the same way.
 //!   - sizes, dates, attributes: straight column scans.
@@ -16,8 +17,9 @@ use regex::bytes::{Regex, RegexBuilder};
 
 use super::simd::Needle;
 use super::{Count, DateField, Dupe, Leaf, Mods, Node, Text, TextKind};
+use crate::index::names::List;
 use crate::index::sort::{self, SortKey};
-use crate::index::{Bits, Index, NONE, filetime, letters};
+use crate::index::{ATTR_DIR, Bits, Index, NONE, filetime, letters, secs_from};
 
 /// Entries per parallel chunk (a multiple of 64).
 const CHUNK: usize = 1 << 15;
@@ -60,6 +62,8 @@ impl By {
 struct PathTest {
     /// The text between its `\`s, each against one name in a row of the path. (None of them: only `whole` can tell.)
     parts: Vec<By>,
+    /// Only a drive's or root's own name can be the first part.
+    rooted: bool,
     /// The first part is the path's start; the last is its end, or (`inside`) something more has to follow it.
     starts: bool,
     ends: bool,
@@ -259,12 +263,16 @@ fn compile_text(t: &Text) -> Result<Compiled, String> {
         let cost = by.cost();
         return Ok(Compiled::Leaf(Test::Name(by, marks), cost));
     }
-    let path = |parts: Vec<By>, starts, ends, inside, whole| {
-        let cost = if parts.is_empty() { 8 } else { 4 + parts.iter().map(By::cost).max().unwrap_or(0) / 2 };
-        Compiled::Leaf(Test::Path(Box::new(PathTest { parts, starts, ends, inside, whole, marks })), cost)
+    let path = |parts: Vec<By>, rooted, starts, ends, inside, whole| {
+        let cost = match parts.iter().map(By::cost).max() {
+            None => 8,
+            Some(_) if rooted => 0, // (walked down from there)
+            Some(most) => 4 + most / 2,
+        };
+        Compiled::Leaf(Test::Path(Box::new(PathTest { parts, rooted, starts, ends, inside, whole, marks })), cost)
     };
     if m.regex {
-        return Ok(path(Vec::new(), false, false, false, By::Regex(regex(&text, m.case, false)?, true)));
+        return Ok(path(Vec::new(), false, false, false, false, By::Regex(regex(&text, m.case, false)?, true)));
     }
     text = text.replace('/', "\\");
     if text.as_bytes().get(1) == Some(&b':') {
@@ -297,7 +305,7 @@ fn compile_text(t: &Text) -> Result<Compiled, String> {
         // It runs over several names: each path has to be looked at whole (if the text ends in part of a name, only
         // those of the entries whose names end so).
         let last = text.rfind('\\').map_or(0, |i| i + 1).max(text.rfind("**").map_or(0, |i| i + 2));
-        let all = path(Vec::new(), starts, ends, inside, whole);
+        let all = path(Vec::new(), false, starts, ends, inside, whole);
         if !ends || last == text.len() {
             return Ok(all);
         }
@@ -312,13 +320,7 @@ fn compile_text(t: &Text) -> Result<Compiled, String> {
     let k = segs.len() - 1;
     let part = |(i, seg): (usize, &&str)| matcher(seg, wild, i > 0 || starts || (at_name && !seg.is_empty()), i < k || ends || inside, m);
     let parts = segs.iter().enumerate().map(part).collect::<Result<_, _>>()?;
-    Ok(path(parts, starts, ends, inside, whole))
-}
-
-/// The entry's name with the `\n` before and after it (what anchored needles expect).
-#[inline]
-fn name_hay(idx: &Index, e: usize) -> &[u8] {
-    &idx.names[idx.off(e) - 1..idx.off(e + 1)]
+    Ok(path(parts, starts || segs[0].contains(':'), starts, ends, inside, whole))
 }
 
 #[inline]
@@ -328,9 +330,20 @@ fn date_in(secs: u32, lo: u64, hi: u64) -> bool {
 }
 
 #[inline]
-fn attr_has(idx: &Index, e: usize, must: u32, not: u32) -> bool {
-    let a = idx.attr(e as u32);
+fn attr_has(a: u32, must: u32, not: u32) -> bool {
     a & must == must && a & not == 0
+}
+
+/// `marks`: see [`Mods::diacritics`].
+fn name_matches(idx: &Index, by: &By, marks: bool, e: usize) -> bool {
+    let (list, i) = idx.names.place(e);
+    let hay = list.hay(i);
+    by.matches(if marks || hay.is_ascii() { hay } else { list.plain.of(i as u32).unwrap_or(hay) })
+}
+
+/// Characters in a name or path.
+fn chars(s: &[u8]) -> u64 {
+    s.iter().filter(|&&b| b & 0xC0 != 0x80).count() as u64
 }
 
 /// The entry's path in `buf`, with a `\n` before and after it like a name.
@@ -345,10 +358,7 @@ fn path_hay<'a>(idx: &Index, e: usize, buf: &'a mut Vec<u8>) -> &'a [u8] {
 /// One entry against one test.
 fn test(idx: &Index, t: &Test, e: usize, buf: &mut Vec<u8>) -> bool {
     match t {
-        Test::Name(by, marks) => {
-            let hay = name_hay(idx, e);
-            by.matches(if *marks || hay.is_ascii() { hay } else { idx.plain.of(e as u32).unwrap_or(hay) })
-        }
+        Test::Name(by, marks) => name_matches(idx, by, *marks, e),
         Test::Path(p) if p.marks => p.whole.matches(path_hay(idx, e, buf)),
         Test::Path(p) => {
             let hay = path_hay(idx, e, buf);
@@ -364,12 +374,11 @@ fn test(idx: &Index, t: &Test, e: usize, buf: &mut Vec<u8>) -> bool {
             };
             date_in(t, lo, hi)
         }
-        &Test::Attr(must, not) => attr_has(idx, e, must, not),
+        &Test::Attr(must, not) => attr_has(idx.attr(e as u32), must, not),
         Test::Folder => idx.is_dir(e as u32),
         Test::File => !idx.is_dir(e as u32),
         &Test::Parent(p) => p.is_some_and(|p| idx.parent[e] == p),
         &Test::Len(lo, hi, path) => {
-            let chars = |s: &[u8]| s.iter().filter(|&&b| b & 0xC0 != 0x80).count() as u64;
             (lo..=hi).contains(&if path { chars(path_hay(idx, e, buf)) - 2 } else { chars(idx.name(e as u32)) })
         }
         Test::Depth(lo, hi, folders) => {
@@ -382,7 +391,7 @@ fn test(idx: &Index, t: &Test, e: usize, buf: &mut Vec<u8>) -> bool {
             idx.is_dir(e as u32) && (lo..=hi).contains(&(idx.children(e as u32).filter(counts).count() as u64))
         }
         Test::Among(b) => b.get(e),
-        Test::Empty => idx.is_dir(e as u32) && idx.first_child[e] == NONE,
+        Test::Empty => idx.is_dir(e as u32) && !idx.has_children(e as u32),
         Test::Root => idx.parent[e] == NONE,
         Test::Dupe(d, all) => all.get_or_init(|| dupes_within(idx, &idx.alive, *d)).get(e),
     }
@@ -391,31 +400,40 @@ fn test(idx: &Index, t: &Test, e: usize, buf: &mut Vec<u8>) -> bool {
 /// The entries of `hits` that share their name (or size) with another entry of `hits`, folders apart from files: equal
 /// keys sit next to each other in the key's order, so one pass over the hits in that order finds them.
 pub fn dupes_within(idx: &Index, hits: &Bits, d: Dupe) -> Bits {
-    let mut out = Bits::new(idx.len());
-    let (key, same): (SortKey, &dyn Fn(u32, u32) -> bool) = match d {
+    let (key, same): (SortKey, &(dyn Fn(u32, u32) -> bool + Sync)) = match d {
         Dupe::Name => (SortKey::Name, &|a, b| crate::index::eq_fold(idx.name(a), idx.name(b))),
         Dupe::Size => (SortKey::Size, &|a, b| idx.size(a) == idx.size(b)),
     };
     let mut hits = hits.clone();
     hits.and(&idx.alive);
     let ids = sort::ordered(idx, &hits, key, false);
-    let mut i = 0;
-    while i < ids.len() {
-        let first = ids.get(i).unwrap();
-        let mut j = i + 1;
-        while j < ids.len() && same(first, ids.get(j).unwrap()) {
-            j += 1;
+    let at = |i| ids.get(i).unwrap();
+    let find = |part: usize| {
+        let mut found = Vec::new();
+        let (mut i, end) = (part * CHUNK, ((part + 1) * CHUNK).min(ids.len()));
+        while i > 0 && i < end && same(at(i - 1), at(i)) {
+            i += 1; // (a group is found in the part it starts in)
         }
-        if j - i > 1 {
-            for dirs in [false, true] {
-                let group = || (i..j).map(|k| ids.get(k).unwrap()).filter(|&e| idx.is_dir(e) == dirs);
-                if group().nth(1).is_some() {
-                    group().for_each(|e| out.set(e as usize));
+        while i < end {
+            let mut j = i + 1;
+            while j < ids.len() && same(at(i), at(j)) {
+                j += 1;
+            }
+            if j - i > 1 {
+                for dirs in [false, true] {
+                    let group = || (i..j).map(at).filter(|&e| idx.is_dir(e) == dirs);
+                    if group().nth(1).is_some() {
+                        found.extend(group());
+                    }
                 }
             }
+            i = j;
         }
-        i = j;
-    }
+        found
+    };
+    let found: Vec<Vec<u32>> = (0..ids.len().div_ceil(CHUNK)).into_par_iter().map(find).collect();
+    let mut out = Bits::new(idx.len());
+    found.iter().flatten().for_each(|&e| out.set(e as usize));
     out
 }
 
@@ -497,7 +515,7 @@ fn bulk(idx: &Index, c: &Compiled) -> Bits {
                         if left == 0 {
                             break;
                         }
-                        if left < n / 32 || by_path_only(it) {
+                        if left < n / one_in(it) {
                             prepare(idx, it);
                             retain_with(a, |e, buf| one(idx, it, e, buf));
                         } else {
@@ -515,12 +533,15 @@ fn bulk(idx: &Index, c: &Compiled) -> Bits {
     }
 }
 
-/// Is there no faster way to find this than looking at each path?
-fn by_path_only(c: &Compiled) -> bool {
+/// Checking up to one in this many entries on their own is faster than finding all that pass (measured).
+fn one_in(c: &Compiled) -> usize {
     match c {
-        Compiled::Leaf(Test::Path(p), _) => p.parts.is_empty(),
-        Compiled::Leaf(Test::Len(_, _, path), _) => *path,
-        _ => false,
+        Compiled::Leaf(Test::Path(p), _) if p.rooted => usize::MAX,
+        Compiled::Leaf(Test::Path(p), _) if !p.parts.is_empty() => 128,
+        Compiled::Leaf(Test::Path(_) | Test::Len(_, _, true), _) => 1, // (nothing but looking at each path)
+        Compiled::Not(x) => one_in(x),
+        Compiled::And(v) | Compiled::Or(v) => v.iter().map(one_in).min().unwrap_or(32),
+        _ => 32,
     }
 }
 
@@ -547,16 +568,27 @@ fn bulk_test(idx: &Index, t: &Test) -> Bits {
             b
         }
         &Test::Dupe(d, _) => dupes_within(idx, &Bits::ones(n), d),
-        // Column scans: the test is picked once, not for each entry.
-        &Test::Size(lo, hi) => par_bits(n, |e| (lo..=hi).contains(&idx.size(e as u32))),
-        &Test::Date(DateField::Modified, lo, hi) => par_bits(n, |e| date_in(idx.mtime[e], lo, hi)),
-        &Test::Date(DateField::Created, lo, hi) => par_bits(n, |e| date_in(idx.ctime[e], lo, hi)),
-        &Test::Attr(must, not) => par_bits(n, |e| attr_has(idx, e, must, not)),
-        Test::Folder => par_bits(n, |e| idx.is_dir(e as u32)),
-        Test::File => par_bits(n, |e| !idx.is_dir(e as u32)),
-        Test::Ext(exts) => par_bits(n, |e| !idx.is_dir(e as u32) && exts.matches(idx.name(e as u32))),
+        &Test::Size(lo, hi) => idx.with_size(lo, hi),
+        &Test::Date(field, lo, hi) => {
+            let (from, to) = (secs_from(lo), secs_from(hi).min(1 << 32));
+            if from >= to {
+                return Bits::new(n);
+            }
+            let (from, more) = (from as u32, (to - 1 - from) as u32);
+            Bits::of(if field == DateField::Modified { &idx.mtime } else { &idx.ctime }, |s| s.wrapping_sub(from) <= more)
+        }
+        &Test::Attr(must, not) => idx.with_attr(|a| attr_has(a, must, not)),
+        Test::Folder => idx.with_attr(|a| a & ATTR_DIR != 0),
+        Test::File => idx.with_attr(|a| a & ATTR_DIR == 0),
+        Test::Ext(exts) => {
+            let mut b = by_names(idx, |name| exts.matches(name));
+            retain(&mut b, |e| !idx.is_dir(e as u32));
+            b
+        }
+        &Test::Len(lo, hi, false) => by_names(idx, |name| (lo..=hi).contains(&chars(name))),
         other => {
-            let mut all = Bits::ones(n);
+            let folders = matches!(other, Test::Children(..) | Test::Empty); // (are all these are about)
+            let mut all = if folders { bulk_test(idx, &Test::Folder) } else { Bits::ones(n) };
             retain_with(&mut all, |e, buf| test(idx, other, e, buf));
             all
         }
@@ -584,97 +616,108 @@ pub fn par_bits(n: usize, f: impl Fn(usize) -> bool + Sync) -> Bits {
 
 /// The entries whose names match.
 fn scan_names(idx: &Index, by: &By, marks: bool) -> Bits {
-    let mut bits = match by {
-        By::Any => Bits::ones(idx.len()),
-        By::Needle(needle, lead) => scan_needle(idx, needle, *lead),
-        By::Regex(re, false) => scan_regex(idx, re),
-        By::Regex(re, true) => par_bits(idx.len(), |e| re.is_match(idx.name(e as u32))),
-    };
-    if !marks {
-        // Names with letters that count as others are matched the way they are searched for.
-        let ids = idx.plain.ids();
-        let found: Vec<bool> = (0..ids.len()).into_par_iter().with_min_len(1024).map(|k| by.matches(idx.plain.hay(k))).collect();
-        for (&e, found) in ids.iter().zip(found) {
-            if found { bits.set(e as usize) } else { bits.clear(e as usize) }
+    let scan = |list: &List| {
+        let mut bits = match by {
+            By::Any => Bits::ones(list.len()),
+            By::Needle(needle, lead) => scan_needle(list, needle, *lead),
+            By::Regex(re, false) => scan_regex(list, re),
+            By::Regex(re, true) => par_bits(list.len(), |i| re.is_match(list.get(i))),
+        };
+        if !marks {
+            // Names with letters that count as others are matched the way they are searched for.
+            let ids = list.plain.ids();
+            let found: Vec<bool> = (0..ids.len()).into_par_iter().with_min_len(1024).map(|k| by.matches(list.plain.hay(k))).collect();
+            ids.iter().zip(found).for_each(|(&i, found)| bits.put(i as usize, found));
         }
+        bits
+    };
+    if matches!(by, By::Any) {
+        return Bits::ones(idx.len());
     }
-    bits
+    idx.names.spread(&scan(&idx.names.uniq), &scan(&idx.names.tail))
 }
 
-/// The bytes of chunk `ci` (entries `e0..e1`): from the `\n` before `e0` through the `\n` after `e1 - 1`.
-fn chunk_hay(idx: &Index, e0: usize, e1: usize) -> (usize, &[u8]) {
-    let start = idx.off(e0) - 1;
-    (start, &idx.names[start..idx.off(e1)])
+/// The entries whose names pass `f`, asked once for each different one.
+fn by_names(idx: &Index, f: impl Fn(&[u8]) -> bool + Sync) -> Bits {
+    let pass = |list: &List| par_bits(list.len(), |i| f(list.get(i)));
+    idx.names.spread(&pass(&idx.names.uniq), &pass(&idx.names.tail))
 }
 
-/// The entry in `e..e1` whose name holds byte `q` (galloping from `e`).
+/// The bytes of the names `a..b`: from the `\n` before the first through the `\n` after the last.
+fn chunk_hay(list: &List, a: usize, b: usize) -> (usize, &[u8]) {
+    let start = list.off(a) - 1;
+    (start, &list.bytes[start..list.off(b)])
+}
+
+/// The name in `i..end` that holds byte `q` (galloping from `i`).
 #[inline]
-fn advance(idx: &Index, mut e: usize, e1: usize, q: usize) -> usize {
-    let off = &idx.name_off;
+fn advance(list: &List, mut i: usize, end: usize, q: usize) -> usize {
+    let at = &list.at;
     let mut step = 1;
-    while e + step < e1 && off[e + step] as usize <= q {
-        e += step;
+    while i + step < end && at[i + step] as usize <= q {
+        i += step;
         step *= 2;
     }
-    // Now off[e] <= q, and the answer is below e + step.
-    let hi = (e + step).min(e1);
-    e + off[e..hi].partition_point(|&o| o as usize <= q) - 1
+    // Now at[i] <= q, and the answer is below i + step.
+    let hi = (i + step).min(end);
+    i + at[i..hi].partition_point(|&o| o as usize <= q) - 1
 }
 
-pub fn scan_needle(idx: &Index, needle: &Needle, lead: usize) -> Bits {
-    let n = idx.len();
+/// The names of a list with the needle in them.
+fn scan_needle(list: &List, needle: &Needle, lead: usize) -> Bits {
+    let n = list.len();
     let mut bits = Bits::new(n);
     bits.words_mut().par_chunks_mut(CHUNK / 64).enumerate().for_each(|(ci, words)| {
-        let e0 = ci * CHUNK;
-        let e1 = (e0 + CHUNK).min(n);
-        let (start, hay) = chunk_hay(idx, e0, e1);
+        let a = ci * CHUNK;
+        let b = (a + CHUNK).min(n);
+        let (start, hay) = chunk_hay(list, a, b);
         let mut pos = 0;
-        let mut e = e0;
+        let mut i = a;
         while let Some(p) = needle.find(hay, pos) {
-            e = advance(idx, e, e1, start + p + lead);
-            let rel = e - e0;
+            i = advance(list, i, b, start + p + lead);
+            let rel = i - a;
             words[rel / 64] |= 1 << (rel % 64);
             // On to the next name: its leading '\n' is where a match for it could start.
-            pos = idx.off(e + 1) - 1 - start;
+            pos = list.off(i + 1) - 1 - start;
         }
     });
     bits
 }
 
-pub fn scan_regex(idx: &Index, re: &Regex) -> Bits {
-    let n = idx.len();
+fn scan_regex(list: &List, re: &Regex) -> Bits {
+    let n = list.len();
     let mut bits = Bits::new(n);
     bits.words_mut().par_chunks_mut(CHUNK / 64).enumerate().for_each(|(ci, words)| {
-        let e0 = ci * CHUNK;
-        let e1 = (e0 + CHUNK).min(n);
-        let (start, hay) = chunk_hay(idx, e0, e1);
-        let mut set = |e: usize| {
-            let rel = e - e0;
+        let a = ci * CHUNK;
+        let b = (a + CHUNK).min(n);
+        let (start, hay) = chunk_hay(list, a, b);
+        let mut set = |i: usize| {
+            let rel = i - a;
             words[rel / 64] |= 1 << (rel % 64);
         };
         let mut pos = 1; // just after the leading '\n'
-        let mut e = e0;
+        let mut i = a;
         while pos < hay.len() {
             let Some(m) = re.find_at(hay, pos) else { break };
             let (s, end) = (m.start(), m.end());
             if s >= hay.len() {
                 break; // an empty match after the last name's '\n' is no name of this chunk
             }
-            let first = advance(idx, e, e1, start + s.max(1));
+            let first = advance(list, i, b, start + s.max(1));
             if hay[s..end].contains(&b'\n') {
                 // The match crossed names (a regex with \s, \n...): check each name it spans on its own.
-                let last = advance(idx, first, e1, start + end.max(1) - 1);
+                let last = advance(list, first, b, start + end.max(1) - 1);
                 for x in first..=last {
-                    if re.is_match(idx.name(x as u32)) {
+                    if re.is_match(list.get(x)) {
                         set(x);
                     }
                 }
-                e = last;
+                i = last;
             } else {
                 set(first);
-                e = first;
+                i = first;
             }
-            pos = idx.off(e + 1) - start; // the start of the next name
+            pos = list.off(i + 1) - start; // the start of the next name
         }
     });
     bits
@@ -697,12 +740,24 @@ fn scan_paths(idx: &Index, t: &PathTest) -> Bits {
     // Hits of part `i`, each on an entry whose folder is a hit of part `i - 1`.
     let mut hits = Bits::new(n);
     for (i, part) in t.parts.iter().enumerate() {
-        let mut now = scan_names(idx, part, t.marks);
-        if i > 0 {
-            retain(&mut now, |e| idx.parent[e] != NONE && hits.get(idx.parent[e] as usize));
-        } else if t.starts {
-            retain(&mut now, |e| idx.parent[e] == NONE);
-        }
+        const FEW: usize = 64;
+        let mut now = if i == 0 && t.rooted {
+            let mut b = Bits::new(n);
+            idx.roots.iter().map(|r| r.entry as usize).filter(|&e| name_matches(idx, part, t.marks, e)).for_each(|e| b.set(e));
+            b
+        } else if i > 0 && hits.iter().nth(FEW).is_none() {
+            // Few folders so far: what is in them, instead of every name.
+            let mut b = Bits::new(n);
+            let inside = hits.iter().flat_map(|p| idx.children(p as u32)).map(|c| c as usize);
+            inside.filter(|&c| name_matches(idx, part, t.marks, c)).for_each(|c| b.set(c));
+            b
+        } else {
+            let mut b = scan_names(idx, part, t.marks);
+            if i > 0 {
+                retain(&mut b, |e| idx.parent[e] != NONE && hits.get(idx.parent[e] as usize));
+            }
+            b
+        };
         for (e, names) in &folders {
             if names.len() > i && row(names, names.len() - 1 - i, i) { now.set(*e) } else { now.clear(*e) }
         }
@@ -723,18 +778,7 @@ fn scan_paths(idx: &Index, t: &PathTest) -> Bits {
             hits.set(*e);
         }
     }
-    let mut stack = Vec::new();
-    for e in hits.iter() {
-        stack.push(e as u32);
-        while let Some(x) = stack.pop() {
-            for c in idx.children(x) {
-                if !found.get(c as usize) {
-                    found.set(c as usize);
-                    stack.push(c);
-                }
-            }
-        }
-    }
+    idx.mark_below(&hits, &mut found);
     found
 }
 
@@ -744,11 +788,134 @@ mod tests {
     use crate::index::tests::*;
     use crate::search::{Mods, parse};
 
+    /// What a search finds, by path; the same as in the index laid out by a compaction.
     fn find(idx: &Index, q: &str) -> Vec<String> {
         let node = parse(q, Mods::default()).unwrap();
-        let mut v: Vec<String> = run(idx, &node).unwrap().iter().map(|e| idx.path(e as u32)).collect();
-        v.sort();
+        let paths = |idx: &Index| {
+            let mut v: Vec<String> = run(idx, &node).unwrap().iter().map(|e| idx.path(e as u32)).collect();
+            v.sort();
+            v
+        };
+        let v = paths(idx);
+        assert_eq!(v, paths(&idx.compacted()), "{q} after a compaction");
         v
+    }
+
+    /// Random changes to two indexes, one of them laid out anew (and saved and loaded) every now and then: they stay the
+    /// same to every search, in every order.
+    #[test]
+    fn a_base_and_a_tail_are_one_index() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: usize| {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            (seed.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n.max(1)
+        };
+        const NAMES: [&str; 14] = ["q.longextension2", "p.LongExtension1", "a", "A", "src", "Src", "index.js", "__init__.py", "\u{fc}ber.txt", "x y", ".git", "b.tar.gz", "IMG.JPG", "\u{65e5}\u{672c}"];
+        let (mut plain, mut laid) = (Index::new(), Index::new());
+        for root in ["C:", r"E:\Photos\2020", "D:"] {
+            plain.add_root(root, meta_dir());
+            laid.add_root(root, meta_dir());
+        }
+        let path_of = |x: &Index, e: u32| x.path(e);
+        for step in 0..1000 {
+            let live: Vec<u32> = plain.alive.iter().map(|e| e as u32).collect();
+            let dirs: Vec<u32> = live.iter().copied().filter(|&e| plain.is_dir(e)).collect();
+            // (Folders of the same path in both; two of one name in a folder are told apart by nothing, so there are none.)
+            let dir = dirs[below(dirs.len())];
+            let twin = laid.lookup(&path_of(&plain, dir)).unwrap();
+            let name = if below(3) == 0 { format!("{}{}", NAMES[below(14)], below(20)) } else { NAMES[below(14)].to_string() };
+            let taken = |x: &Index, d: u32| x.children(d).any(|c| wtf8(x, c).eq_ignore_ascii_case(&name));
+            match below(10) {
+                0..=6 if !taken(&plain, dir) => {
+                    let size = if below(30) == 0 { 5 << 30 } else { below(9) as u64 * 1000 };
+                    let meta = if below(4) == 0 { meta_dir() } else { meta_file(size, below(500) as u64) };
+                    plain.push(dir, name.as_bytes(), meta);
+                    laid.push(twin, name.as_bytes(), meta);
+                }
+                7 if plain.parent[dir as usize] != NONE && below(3) == 0 => {
+                    plain.kill(dir);
+                    laid.kill(twin);
+                }
+                8 => {
+                    let files: Vec<u32> = live.iter().copied().filter(|&e| !plain.is_dir(e)).collect();
+                    if let Some(&f) = files.get(below(files.len())) {
+                        let g = laid.lookup(&path_of(&plain, f)).unwrap();
+                        if below(2) == 0 {
+                            let meta = meta_file(below(9) as u64 * 1000, below(500) as u64 + 1);
+                            plain.set_meta(f, meta);
+                            laid.set_meta(g, meta);
+                        } else {
+                            plain.kill(f);
+                            laid.kill(g);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if below(150) == 0 {
+                laid.compact();
+                assert_eq!((laid.names.base(), laid.len()), (plain.live, plain.live));
+            }
+            if below(300) == 0 {
+                laid = crate::index::store::tests::reloaded(&laid);
+            }
+            if step % 50 != 49 {
+                continue;
+            }
+            let orders = sort::build(&laid, &[SortKey::Size, SortKey::Mtime]);
+            laid.sorts.install(orders);
+            assert_eq!(plain.live, laid.live);
+            let roots = |x: &Index| x.roots.iter().map(|r| (r.path.clone(), x.size(r.entry), x.below(r.entry).len())).collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(roots(&plain), roots(&laid));
+            for q in [
+                "", "a", "src", "case:Src", "uber", "index.js", "*.txt", "x?y", "ext:gz;jpg", "ext:", "regex:^[ax]", "!a", r"src\", r"c:\", r"photos\2020\", r"\src\a", r"s*\*.js",
+                r"c:\**\a*", "empty:", "child:index.js", "childcount:>2", "dupe:", "len:1", "depth:2", "size:>3kb", "ww:x", "root:", "folder: src", "path:git", r"src\ index a|b",
+                "dm:<1970", "dm:>=1970", "dc:1970-1-1", "size:<1kb", "size:>4gb", "size:5gb", "size:", "attrib:d", "!folder:", "file:", r"c:\src\a", r"c:\ a", r"d:\s*\", r"startwith:c:\src",
+                r"a c:\src\|d:\", r"!c:\ index", "sizedupe: a", "len:>9", r"e:\photos\2020\a", "regex:c.*src.*js$", r"path:a\src",
+            ] {
+                let node = parse(q, Mods::default()).unwrap();
+                let hits = |x: &Index| {
+                    let hits = run(x, &node).unwrap();
+                    // The same as asking for each entry.
+                    if !q.contains("dupe") {
+                        let c = compile(x, &node).unwrap();
+                        prepare(x, &c);
+                        let mut slow = par_bits(x.len(), |e| one(x, &c, e, &mut Vec::new()));
+                        slow.and(&x.alive);
+                        assert_eq!(hits, slow, "{q} at {step}");
+                    }
+                    hits
+                };
+                let (a, b) = (hits(&plain), hits(&laid));
+                for key in SortKey::ALL {
+                    // Equal keys go by id, which isn't the same in both: those are compared as sets.
+                    let list = |x: &Index, h: &Bits| sort::ordered(x, h, key, false).iter().map(|e| (key_of(x, key, e), x.path(e))).collect::<Vec<_>>();
+                    let (mut a, mut b) = (list(&plain, &a), list(&laid, &b));
+                    assert!(a.iter().map(|x| &x.0).eq(b.iter().map(|x| &x.0)), "{q} by {key:?} at {step}");
+                    a.sort();
+                    b.sort();
+                    assert_eq!(a, b, "{q} by {key:?} at {step}");
+                }
+            }
+        }
+    }
+
+    fn wtf8(x: &Index, e: u32) -> String {
+        crate::index::wtf8_lossy(x.name(e))
+    }
+
+    fn key_of(x: &Index, key: SortKey, e: u32) -> String {
+        match key {
+            SortKey::Name => wtf8(x, e),
+            SortKey::Path => x.path(e),
+            SortKey::Size => x.size(e).to_string(),
+            SortKey::Ext => format!("{:?} {}", if x.is_dir(e) { &b""[..] } else { sort::ext_of(x.name(e)) }, wtf8(x, e)),
+            SortKey::Mtime => x.mtime[e as usize].to_string(),
+            SortKey::Ctime => x.ctime[e as usize].to_string(),
+            SortKey::Attr => x.attr(e).to_string(),
+        }
     }
 
     #[test]

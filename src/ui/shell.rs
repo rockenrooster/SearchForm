@@ -19,7 +19,7 @@ use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, O
 use windows_sys::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::Controls::{HIMAGELIST, ILD_TRANSPARENT, ImageList_Draw};
 use windows_sys::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW,
+    FO_DELETE, FO_RENAME, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW,
     SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, ShellExecuteExW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -251,19 +251,32 @@ fn set_clipboard(hwnd: HWND, formats: &[(u32, Vec<u8>)]) -> bool {
 
 /// Moves the files to the Recycle Bin, after Windows' own confirmation. True if the user went ahead.
 pub fn recycle(hwnd: HWND, paths: &[String]) -> bool {
-    let mut from: Vec<u16> = Vec::new();
-    for p in paths {
-        from.extend(p.encode_utf16());
-        from.push(0);
-    }
-    from.push(0);
+    file_operation(hwnd, FO_DELETE, paths, None)
+}
+
+/// Renames a file or folder as Explorer does (which can undo it); Windows asks if something is in the way.
+pub fn rename(hwnd: HWND, from: &str, to: &str) -> bool {
+    file_operation(hwnd, FO_RENAME, &[from.to_string()], Some(to))
+}
+
+fn file_operation(hwnd: HWND, what: u32, paths: &[String], to: Option<&str>) -> bool {
+    let list = |paths: &mut dyn Iterator<Item = &str>| -> Vec<u16> { paths.flat_map(|p| p.encode_utf16().chain([0])).chain([0]).collect() };
+    let from = list(&mut paths.iter().map(String::as_str));
+    let to = to.map(|t| list(&mut [t].into_iter()));
     let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
     op.hwnd = hwnd;
-    op.wFunc = FO_DELETE;
+    op.wFunc = what;
     op.pFrom = from.as_ptr();
+    op.pTo = to.as_ref().map_or(std::ptr::null(), |t| t.as_ptr());
     op.fFlags = (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING) as u16;
-    // SAFETY: a double-NUL-terminated list; Windows asks for confirmation itself.
-    unsafe { SHFileOperationW(&mut op) == 0 && op.fAnyOperationsAborted == 0 }
+    // SAFETY: double-NUL-terminated lists; Windows asks for confirmation itself.
+    let r = unsafe { SHFileOperationW(&mut op) };
+    // What it gives up on without a word: a drive's root, no access, a path it finds too long or not there (any more).
+    if matches!(r, 0x2 | 0x3 | 0x74 | 0x78 | 0x79 | 0x7C | 0x81 | 0xB7) {
+        let what = if r == 0x78 { "you may not change it" } else { "its path is too long for Windows' own file functions, or it isn't there any more" };
+        super::message_box(hwnd, &format!("Windows couldn't do that with\n{}\n\nMost likely {what}.", paths[0]), MB_OK | MB_ICONWARNING);
+    }
+    r == 0 && op.fAnyOperationsAborted == 0
 }
 
 thread_local! {

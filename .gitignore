@@ -13,3 +13,6 @@
 Backup_pre-*/
 
 /.claude/settings.local.json
+
+# The code index some tools keep here
+/.codegraph/

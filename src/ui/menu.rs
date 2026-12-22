@@ -18,6 +18,7 @@ pub const SELECT_ALL: u32 = 1011;
 pub const INVERT: u32 = 1012;
 pub const DELETE: u32 = 1013;
 pub const PROPERTIES: u32 = 1014;
+pub const RENAME: u32 = 1015;
 pub const SORT: u32 = 1020; // + index into SORTS
 pub const ASCENDING: u32 = 1030;
 pub const DESCENDING: u32 = 1031;
@@ -94,6 +95,7 @@ pub fn build() -> (HMENU, Dynamic) {
     item(edit, SELECT_ALL, "Select &All\tCtrl+A");
     item(edit, INVERT, "&Invert Selection");
     sep(edit);
+    item(edit, RENAME, "Rena&me\tF2");
     item(edit, DELETE, "&Delete\tDel");
     item(edit, PROPERTIES, "P&roperties\tAlt+Enter");
 

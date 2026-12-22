@@ -323,7 +323,8 @@ fn adopt(dst: &mut Tree, src: &mut Tree, sl: u32) -> u32 {
     top
 }
 
-/// Lists `root` and everything below it with `threads` threads. `progress` counts entries as they are read.
+/// Lists `root` and everything below it with `threads` threads, but for the folders `skip` names. `progress` counts
+/// entries as they are read.
 pub fn walk(root: &[u8], threads: usize, cancel: &AtomicBool, progress: &AtomicU64, skip: &(dyn Fn(&[u8]) -> bool + Sync)) -> Tree {
     struct Queue {
         jobs: Mutex<Vec<(u32, Vec<u8>)>>,
@@ -341,7 +342,7 @@ pub fn walk(root: &[u8], threads: usize, cancel: &AtomicBool, progress: &AtomicU
                     crate::win::background_thread();
                     let mut mine = Vec::new();
                     let mut buf = Vec::new();
-                    let mut children = Vec::new();
+                    let (mut children, mut skipped) = (Vec::new(), Vec::new());
                     loop {
                         let job = {
                             let mut jobs = q.jobs.lock().unwrap_or_else(|p| p.into_inner());
@@ -366,6 +367,7 @@ pub fn walk(root: &[u8], threads: usize, cancel: &AtomicBool, progress: &AtomicU
                         };
                         progress.fetch_add(listing.items.len() as u64, Ordering::Relaxed);
                         children.clear();
+                        skipped.clear();
                         for i in 0..listing.items.len() {
                             let it = listing.items[i];
                             if !descend(&it) {
@@ -378,11 +380,15 @@ pub fn walk(root: &[u8], threads: usize, cancel: &AtomicBool, progress: &AtomicU
                             }
                             child.extend_from_slice(listing.name(&it));
                             if skip(&child) {
+                                skipped.push(i);
                                 continue;
                             }
                             let cid = next_job.fetch_add(1, Ordering::Relaxed);
                             listing.items[i].child = cid;
                             children.push((cid, child));
+                        }
+                        for &i in skipped.iter().rev() {
+                            listing.items.remove(i);
                         }
                         mine.push((id, listing));
                         if !children.is_empty() {

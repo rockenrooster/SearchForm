@@ -59,8 +59,10 @@ impl Drop for Journal {
     }
 }
 
-/// What changed, by file ID: folders whose contents changed, and folders made or renamed into their name (one of
-/// the same name that the index has is another folder).
+/// What changed, by file ID: folders whose contents changed (a new folder is one of them), and folders renamed into
+/// their name: one of the same name that the index has is another folder, with other things in it. A new folder isn't:
+/// what comes into it is reported by itself, and DrivePool makes a folder the pool has long had whenever it puts the
+/// first of its files on another disk.
 #[derive(Default, Debug)]
 pub struct Batch {
     pub dirty_folders: Vec<u64>,
@@ -205,8 +207,10 @@ impl Journal {
                     } else if reason & REASON_FILE_DELETE != 0 {
                         self.names.remove(&frn);
                     }
-                    if reason & (REASON_FILE_CREATE | REASON_RENAME_NEW_NAME) != 0 {
+                    if reason & REASON_RENAME_NEW_NAME != 0 {
                         b.fresh.push(frn);
+                    } else if reason & REASON_FILE_CREATE != 0 {
+                        b.dirty_folders.push(frn);
                     }
                 }
                 b.dirty_folders.push(parent);
@@ -323,8 +327,9 @@ mod tests {
         assert!(dirty.iter().any(|p| want.ends_with(p.as_str())), "the temp folder's change was not seen");
         // A folder renamed while only a folder below it is known by path: later changes there have the new path.
         std::fs::create_dir_all(dir.join("app").join("src")).unwrap();
-        let (from, _, fresh) = seen(&mut j, from);
-        assert!(fresh.iter().any(|p| p.ends_with("\\app\\src")), "new folders are reported: {fresh:?}");
+        let (from, dirty, fresh) = seen(&mut j, from);
+        assert!(dirty.iter().any(|p| p.ends_with("\\app\\src")), "new folders are reported: {dirty:?}");
+        assert!(!fresh.iter().any(|p| p.contains("\\app")), "but not as others in the place of old ones: {fresh:?}");
         std::fs::write(dir.join("app").join("src").join("a.rs"), b"x").unwrap();
         let (from, dirty, _) = seen(&mut j, from);
         assert!(dirty.iter().any(|p| p.ends_with("\\app\\src")), "{dirty:?}");

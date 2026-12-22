@@ -38,6 +38,22 @@ pub fn find(class: &str) -> Option<HWND> {
     (!h.is_null()).then_some(h)
 }
 
+/// The window of that class that belongs to process `pid`: a test instance beside the installed SearchForm.
+pub fn find_in(class: &str, pid: u32) -> Option<HWND> {
+    let class = wide(class);
+    let next = |after: HWND| {
+        // SAFETY: a NUL-terminated class name.
+        let h = unsafe { FindWindowExW(std::ptr::null_mut(), after, class.as_ptr(), std::ptr::null()) };
+        (!h.is_null()).then_some(h)
+    };
+    std::iter::successors(next(std::ptr::null_mut()), |&h| next(h)).find(|&h| {
+        let mut of = 0;
+        // SAFETY: plain call.
+        unsafe { GetWindowThreadProcessId(h, &mut of) };
+        of == pid
+    })
+}
+
 /// The window Everything answers on: version 1.5a's instance, else the default one (unless SearchForm, which takes
 /// that name when no Everything is running, has it).
 pub fn everything() -> Option<HWND> {

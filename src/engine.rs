@@ -16,7 +16,7 @@ use crate::fs::journal::{Journal, JournalError};
 use crate::fs::scan::{self, Tree};
 use crate::fs::volumes::{self, DRIVE_FIXED, DRIVE_REMOVABLE, Member};
 use crate::fs::{mft, watch};
-use crate::index::{ATTR_DIR, Index, Meta, NONE, Root, Source, secs, sort, store, wtf8_lossy};
+use crate::index::{ATTR_DIR, Index, Meta, NONE, Root, Source, eq_fold, secs, sort, store, wtf8_lossy};
 use crate::search::{Mods, Text, eval, parse};
 use crate::win;
 
@@ -27,7 +27,7 @@ pub struct Options {
     pub skip: Vec<String>,
     /// Folders indexed on their own (other file systems, network shares).
     pub folders: Vec<String>,
-    /// Folders never indexed, with everything below them.
+    /// Folders never indexed, with everything below them: paths, or names (`node_modules`) wherever they are.
     pub exclude: Vec<String>,
     /// Index removable drives too.
     pub removable: bool,
@@ -137,10 +137,20 @@ pub struct Status {
     pub methods: Vec<(String, Method)>,
     /// Roots that couldn't be read, or not whole (an offline share, no access, a pool's disk); tried again later.
     pub unread: Vec<String>,
+    /// The DrivePool pools that are indexed.
+    pub pools: Vec<Plan>,
+}
+
+/// On which of its pool's disks a file or folder really is: the disk's label and the path there. (This asks the disks:
+/// one that sleeps takes seconds to wake.)
+pub fn disks_of(pool: &Plan, path: &str) -> Vec<(String, String)> {
+    let rest = &path[pool.path.len()..];
+    let there = pool.members.iter().map(|m| (m.label.clone(), format!("{}{rest}", m.path())));
+    there.filter(|(_, p)| scan::stat(p.as_bytes()).is_some()).collect()
 }
 
 enum Job {
-    /// Under `root`: folders to list again, folders new under their names, and how far one of its journals has been
+    /// Under `root`: folders to list again, folders renamed into their names, and how far one of its journals has been
     /// read (volume, USN).
     Dirty { root: String, folders: Vec<String>, fresh: Vec<String>, position: Option<(String, i64)> },
     /// A root read whole; `partial`: it, or a pool's disk, couldn't be.
@@ -265,8 +275,34 @@ impl Engine {
     }
 }
 
+/// Is this in a folder never to index: one given by its path, or any of a name (`node_modules`)?
 fn is_excluded(exclude: &[String], path: &[u8]) -> bool {
-    exclude.iter().any(|x| is_under(path, x.trim_end_matches('\\').as_bytes()))
+    exclude.iter().any(|x| match folder_name(x) {
+        Some(name) => path.split(|&b| b == b'\\').any(|part| eq_fold(part, name.as_bytes())),
+        None => is_under(path, x.trim_end_matches('\\').as_bytes()),
+    })
+}
+
+/// A folder never to index that is given by its name alone.
+fn folder_name(x: &str) -> Option<&str> {
+    (!x.is_empty() && !x.contains(['\\', '/', ':'])).then_some(x)
+}
+
+/// The entries of the folders never to index that are in the index.
+fn excluded_entries<'a>(idx: &Index, exclude: impl Iterator<Item = &'a String>) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    for x in exclude {
+        match folder_name(x) {
+            Some(name) => names.push(name.as_bytes()),
+            None => out.extend(idx.lookup(x)),
+        }
+    }
+    if !names.is_empty() {
+        out.extend((0..idx.len() as u32).filter(|&e| idx.is_dir(e) && names.iter().any(|n| eq_fold(idx.name(e), n))));
+    }
+    out.retain(|&e| idx.parent[e as usize] != NONE); // never a whole drive
+    out
 }
 
 /// Is `path` the folder `root` or something in it (without case)?
@@ -490,9 +526,16 @@ fn meta_differs(old: &Meta, new: &Meta) -> bool {
 /// A new item of a listed folder: its name and details, what is in it (a folder's tree), or that tree built apart.
 type Added = (Vec<u8>, Meta, Option<Tree>, Option<Index>);
 
+/// Is `path` one of these (lowercase) folders, or in one?
+fn covered(path: &str, folders: &HashSet<String>) -> bool {
+    let p = path.trim_end_matches('\\').to_lowercase();
+    !folders.is_empty() && (folders.contains(&p) || p.match_indices('\\').any(|(i, _)| folders.contains(&p[..i])))
+}
+
 /// Lists one folder again and brings the index in line with it. New subfolders are read whole, and so is one that took
-/// the name of another (`fresh`: lowercase paths of folders made or renamed in since). False if stopped first.
-fn rescan_folder(eng: &Engine, path: &str, exclude: &[String], fresh: &HashSet<String>) -> bool {
+/// the name of another (`fresh`: lowercase paths of folders renamed into their name since); those are added to
+/// `walked`. False if stopped first.
+fn rescan_folder(eng: &Engine, path: &str, exclude: &[String], fresh: &HashSet<String>, walked: &mut HashSet<String>) -> bool {
     // The nearest folder the index has, at or above `path`, and its root.
     let found = {
         let idx = eng.read();
@@ -557,10 +600,11 @@ fn rescan_folder(eng: &Engine, path: &str, exclude: &[String], fresh: &HashSet<S
             }
             kills.push(id);
         }
-        if is_excluded(exclude, &child) {
+        if dir && is_excluded(exclude, &child) {
             continue;
         }
         let tree = scan::descend(it).then(|| {
+            walked.insert(wtf8_lossy(&child).to_lowercase());
             let skip = |p: &[u8]| is_excluded(exclude, p);
             scan::walk(&child, 2, &eng.stop, &AtomicU64::new(0), &skip)
         });
@@ -614,22 +658,19 @@ fn rescan_folder(eng: &Engine, path: &str, exclude: &[String], fresh: &HashSet<S
     true
 }
 
-/// Rebuilds the presorted orders when many entries are waiting to be sorted per query (or, with `force`, when any
-/// are: after a quiet spell, or a root was read).
+/// The orders that are saved, and carried over by a compaction, if they are current. (The other two come with the
+/// layout: see [`Index`].)
+const KEPT: [sort::SortKey; 2] = [sort::SortKey::Size, sort::SortKey::Mtime];
+
 /// Keeps the presorted orders current: folds what changed into them (one pass each, no full sort), or builds an
-/// order that doesn't exist yet. With `all`, every order (a root was just read); else only those searched with in
-/// the last ten minutes: an unused order just collects marks, which a search sorts in (and the next fold clears).
-fn maintain_orders(eng: &Engine, all: bool, stale_for_long: bool) {
-    // (key, searched with in the last ten seconds: someone is searching now)
-    let keys: Vec<(sort::SortKey, bool)> = if all {
-        sort::PRESORTED.iter().map(|k| (*k, true)).collect()
-    } else {
+/// order that doesn't exist yet. Those in `force`, and those searched with in the last ten minutes: an unused order
+/// just collects marks, which a search sorts in (and the next fold clears).
+fn maintain_orders(eng: &Engine, force: &[sort::SortKey], stale_for_long: bool) {
+    // (key, wanted now: someone searched with it in the last ten seconds)
+    let keys: Vec<(sort::SortKey, bool)> = {
         let used = eng.used.lock().unwrap_or_else(|p| p.into_inner());
-        sort::PRESORTED
-            .iter()
-            .copied()
-            .filter_map(|k| used.get(&k).filter(|t| t.elapsed() < Duration::from_secs(600)).map(|t| (k, t.elapsed() < Duration::from_secs(10))))
-            .collect()
+        let ago = |k| if force.contains(k) { Some(Duration::ZERO) } else { used.get(k).map(Instant::elapsed) };
+        sort::PRESORTED.iter().filter_map(|k| Some((*k, ago(k).filter(|t| t.as_secs() < 600)?.as_secs() < 10))).collect()
     };
     let t = Instant::now();
     let done: Vec<(sort::SortKey, sort::Order)> = win::background_pool().install(|| {
@@ -644,7 +685,7 @@ fn maintain_orders(eng: &Engine, all: bool, stale_for_long: bool) {
                     // A few thousand changes cost a search a few milliseconds to sort in: not worth a fold yet,
                     // unless someone is searching right now (then the order is kept clean, so a search for
                     // everything is the order itself).
-                    b if !all && !active && b < 5000 && !stale_for_long => {}
+                    b if !active && b < 5000 && !stale_for_long => {}
                     // Most of it new (a root was just read): sorting it all beats placing each one.
                     b if b > n / 8 => out.extend(sort::build(&idx, &[k])),
                     _ => out.extend(sort::fold(&idx, k).map(|o| (k, o))),
@@ -664,7 +705,7 @@ fn maintain_orders(eng: &Engine, all: bool, stale_for_long: bool) {
 }
 
 fn save(eng: &Engine) -> u64 {
-    maintain_orders(eng, true, true);
+    maintain_orders(eng, &KEPT, true);
     let idx = eng.index.read().unwrap_or_else(|p| p.into_inner());
     let t = Instant::now();
     match store::save(&idx, &eng.db) {
@@ -674,17 +715,18 @@ fn save(eng: &Engine) -> u64 {
     idx.changes
 }
 
-/// Drops dead entries once they are over a tenth of the index: a drive read again leaves its old copy, which would
-/// stay in memory (and in every search) until the next start.
+/// Lays the index out anew once a tenth of it is dead (a drive read again leaves its old copy) or a twentieth is new:
+/// both cost memory and time in every search until then.
 fn tidy(eng: &Engine) {
     if !eng.read().wasteful() {
         return;
     }
     let t = Instant::now();
-    maintain_orders(eng, true, true); // clean orders are carried over, any other would be built again
-    let new = eng.read().compacted();
+    maintain_orders(eng, &KEPT, true); // clean orders are carried over, any other would be built again
+    let new = win::background_pool().install(|| eng.read().compacted());
     let old = std::mem::replace(&mut *eng.write(), new);
-    win::log(&format!("dropped {} dead entries in {:.1?}", old.len() - old.live, t.elapsed()));
+    let (dead, new) = (old.len() - old.live, old.len() - old.names.base());
+    win::log(&format!("laid the index out anew in {:.1?}: {dead} dead entries dropped, {new} new ones taken in; {} MB", t.elapsed(), win::private_mb()));
     drop(old);
     (eng.notify)();
 }
@@ -692,8 +734,14 @@ fn tidy(eng: &Engine) {
 /// How often a root that couldn't be read is tried again.
 const RETRY: Duration = Duration::from_secs(300);
 
-/// Changes waiting to be looked at: folders to list again, folders new under their names (lowercase), and how far
-/// each journal (root, volume) has been read once those have been.
+/// How often the index may be laid out anew, and is saved while running if the drives can't be read again in seconds.
+/// If they can (the service is there), once a day is enough: it is also saved at every exit and when Windows shuts
+/// down, and hundreds of megabytes every two hours wear out a disk for nothing.
+const LOOK: Duration = Duration::from_secs(2 * 3600);
+const DAY: Duration = Duration::from_secs(24 * 3600);
+
+/// Changes waiting to be looked at: folders to list again, folders that took their name from another (lowercase), and
+/// how far each journal (root, volume) has been read once those have been.
 #[derive(Default)]
 struct Waiting {
     folders: BTreeSet<String>,
@@ -738,6 +786,8 @@ struct Updater {
 impl Updater {
     /// Reads roots the index doesn't have (or has from a journal that can't bring it up to date) and watches each.
     fn start_plans(&mut self) {
+        let pools = self.plans.iter().filter(|p| p.pool()).cloned().collect();
+        self.eng.set_status(|s| s.pools = pools);
         for p in self.plans.clone() {
             let first = self.seen.insert(p.path.clone());
             let saved = self.eng.read().roots.iter().find(|r| r.path.eq_ignore_ascii_case(&p.path)).cloned();
@@ -748,7 +798,10 @@ impl Updater {
                 let other = r.sources.len() + missing.len() != p.sources.len();
                 // Without a journal, what changed while SearchForm was closed left no trace: read once per start.
                 let untraced = p.sources.is_empty() || (!missing.is_empty() && missing.iter().all(|(v, _)| Journal::open(v).is_err()));
-                !other && if untraced { !first } else { missing.is_empty() }
+                // A journal that was made anew or no longer reaches back to where the index stopped. Seen here, a pool
+                // is read once; its watchers would each ask for it.
+                let lost = |s: &Source| Journal::open(&s.volume).is_ok_and(|j| j.id != s.journal_id || j.first_usn > s.next_usn);
+                !other && if untraced { !first } else { missing.is_empty() && !(first && r.sources.iter().any(lost)) }
             });
             if current {
                 self.watch_root(&p, &saved.unwrap_or_default().sources);
@@ -821,7 +874,8 @@ impl Updater {
         if !partial || (!known && !tree.unread()) {
             // Part of a pool is better than none, but without journal positions: it is read again at the next start.
             self.install(plan, tree, if partial { Vec::new() } else { sources });
-            maintain_orders(&self.eng, true, true);
+            // Only the orders in use: once the last root is in, the index is laid out anew, which orders it.
+            maintain_orders(&self.eng, &[], true);
         }
         self.eng.set_status(|s| {
             s.unread.retain(|r| *r != path);
@@ -848,11 +902,8 @@ impl Updater {
         let top = part.add_root(&plan.path, meta);
         scan::add_tree(&mut part, top, &tree);
         drop(tree);
-        for x in &self.opts.exclude {
-            if let Some(e) = part.lookup(x).filter(|&e| e != top) {
-                part.kill(e);
-            }
-        }
+        let out = excluded_entries(&part, self.opts.exclude.iter());
+        part.kill_all(&out);
         let root = part.roots.last_mut().unwrap();
         root.sources = sources;
         root.pool = plan.pool();
@@ -886,21 +937,22 @@ impl Updater {
         self.plans = plan(&self.opts);
         self.prune();
         // Folders excluded from now on go; those no longer excluded are read with the folder above them.
-        {
-            let mut idx = self.eng.write();
-            for x in self.opts.exclude.iter().filter(|x| !old.exclude.contains(x)) {
-                if let Some(e) = idx.lookup(x).filter(|&e| idx.parent[e as usize] != NONE) {
-                    idx.kill(e);
-                }
-            }
+        let out = excluded_entries(&self.eng.read(), self.opts.exclude.iter().filter(|x| !old.exclude.contains(x)));
+        if !out.is_empty() {
+            self.eng.write().kill_all(&out);
         }
-        for x in old.exclude.iter().filter(|x| !self.opts.exclude.contains(x)) {
-            if let Some(i) = x.trim_end_matches('\\').rfind('\\') {
-                self.waiting.folders.insert(x[..i].to_string());
-                self.first_waiting.get_or_insert_with(Instant::now);
-            }
+        let back: Vec<&String> = old.exclude.iter().filter(|x| !self.opts.exclude.contains(x)).collect();
+        for i in back.iter().filter_map(|x| Some((x, x.trim_end_matches('\\').rfind('\\')?))) {
+            self.waiting.folders.insert(i.0[..i.1].to_string());
+            self.first_waiting.get_or_insert_with(Instant::now);
         }
         self.start_plans();
+        if back.iter().any(|x| folder_name(x).is_some()) {
+            // They can be anywhere.
+            for p in self.plans.clone() {
+                self.on_rescan(&p.path);
+            }
+        }
     }
 
     /// Takes roots out of the index that aren't asked for. A drive that isn't there now (or is locked) keeps its
@@ -953,9 +1005,14 @@ impl Updater {
         if std::env::var_os("SEARCHFORM_TRACE_MEM").is_some() {
             win::log(&format!("rescanning {} folders; {} MB", w.folders.len(), win::private_mb()));
         }
-        // Parents sort before their children, so a new folder is read once, by its parent's listing.
+        // Parents sort before their children, so a new folder is read whole once, by its parent's listing: what else
+        // changed in it before now is in the index with that.
+        let mut walked = HashSet::new();
         for f in &w.folders {
-            if !is_excluded(&self.opts.exclude, f.as_bytes()) && !rescan_folder(&self.eng, f, &self.opts.exclude, &w.fresh) {
+            if is_excluded(&self.opts.exclude, f.as_bytes()) || covered(f, &walked) {
+                continue;
+            }
+            if !rescan_folder(&self.eng, f, &self.opts.exclude, &w.fresh, &mut walked) {
                 return; // stopping: the journal positions stay, so the next start looks at these folders again
             }
         }
@@ -972,14 +1029,16 @@ impl Updater {
 }
 
 fn updater(eng: Arc<Engine>, rx: Receiver<Job>, opts: Options) {
-    // The saved index, made compact (dead entries out, path order back) before anyone searches it.
+    // The saved index is searched as it is: if it is due to be laid out anew, that comes a minute later. Only one
+    // without its orders (saved before its drives were all read) isn't ready like that.
     let t = Instant::now();
     match store::load(&eng.db) {
         Ok(mut idx) => {
-            if idx.wasteful() {
+            let missing = |idx: &Index| -> Vec<sort::SortKey> { sort::PRESORTED.iter().copied().filter(|k| idx.sorts.get(*k).is_none()).collect() };
+            if !missing(&idx).is_empty() && idx.wasteful() {
                 idx.compact();
             }
-            let missing: Vec<sort::SortKey> = sort::PRESORTED.iter().copied().filter(|k| idx.sorts.get(*k).is_none()).collect();
+            let missing = missing(&idx);
             if !missing.is_empty() {
                 let built = win::background_pool().install(|| sort::build(&idx, &missing));
                 idx.sorts.install(built);
@@ -1018,6 +1077,7 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, opts: Options) {
     let mut last_orders = Instant::now();
     let mut last_fold = Instant::now();
     let mut last_look = Instant::now();
+    let mut next_tidy = Instant::now() + Duration::from_secs(60);
     loop {
         let stopping = eng.stop.load(Ordering::Relaxed);
         match rx.recv_timeout(Duration::from_millis(100)) {
@@ -1044,6 +1104,7 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, opts: Options) {
             // Changes still waiting are in the journals after the saved positions: the next start reads them.
             Ok(Job::Quit) | Err(RecvTimeoutError::Disconnected) => {
                 eng.stop.store(true, Ordering::Relaxed);
+                win::foreground_thread(); // Setup, or Windows shutting down, waits for this
                 if eng.read().changes != saved_changes {
                     save(&eng);
                 }
@@ -1065,7 +1126,7 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, opts: Options) {
         // Orders in use: folded when many changes wait, or every 30 seconds; looked at every two seconds.
         if last_orders.elapsed() > Duration::from_secs(2) {
             let long = last_fold.elapsed() > Duration::from_secs(30);
-            maintain_orders(&eng, false, long);
+            maintain_orders(&eng, &[], long);
             if long {
                 last_fold = Instant::now();
             }
@@ -1076,12 +1137,14 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, opts: Options) {
             u.look_at_drives();
             u.retry_unread();
         }
-        if last_save.elapsed() > Duration::from_secs(2 * 3600) && u.running.is_empty() {
-            if eng.read().changes != saved_changes {
-                tidy(&eng);
+        if Instant::now() > next_tidy && u.running.is_empty() {
+            next_tidy = Instant::now() + LOOK;
+            tidy(&eng);
+            let every = if mft::service_there() { DAY } else { LOOK };
+            if last_save.elapsed() > every && eng.read().changes != saved_changes {
                 saved_changes = save(&eng);
+                last_save = Instant::now();
             }
-            last_save = Instant::now();
         }
     }
 }
@@ -1098,6 +1161,10 @@ mod tests {
         assert!(!is_excluded(&ex, br"C:\Windows\WinSxS2"));
         assert!(is_excluded(&ex, br"D:\Temp\a"));
         assert!(!is_excluded(&ex, br"D:\Tempest"));
+        // By name, wherever it is.
+        let ex = vec!["Node_Modules".to_string(), ".git".to_string()];
+        assert!(is_excluded(&ex, br"D:\a\node_modules") && is_excluded(&ex, br"D:\a\node_modules\b\c.js") && is_excluded(&ex, br"C:\.git"));
+        assert!(!is_excluded(&ex, br"D:\a\node_modules2\x") && !is_excluded(&ex, br"D:\a\.gitignore") && !is_excluded(&["".to_string()], b"C:"));
     }
 
     /// The whole engine on a temp folder: index, search, see a new file through the watcher, save, load.
@@ -1126,6 +1193,18 @@ mod tests {
         assert!(wait(&eng, "beta", 1), "a new file shows up");
         std::fs::remove_file(dir.join("sub").join("alpha.txt")).unwrap();
         assert!(wait(&eng, "alpha", 0), "a deleted file goes");
+        // A deep tree made at once is read once, not again for each folder in it.
+        let mut deep = dir.join("deep");
+        for level in 0..8 {
+            deep.push(format!("level{level}"));
+            std::fs::create_dir_all(&deep).unwrap();
+            for i in 0..30 {
+                std::fs::write(deep.join(format!("omega{i}.txt")), b"o").unwrap();
+            }
+        }
+        assert!(wait(&eng, "omega", 240), "all of the deep tree");
+        let (len, live) = (eng.read().len(), eng.read().live);
+        assert!(len < live * 5 / 2, "{len} entries made for {live}");
         eng.shutdown();
         // A folder without a journal: what was made while SearchForm was closed shows after the next start.
         std::fs::write(dir.join("sub").join("gamma.txt"), b"g").unwrap();
@@ -1181,8 +1260,18 @@ mod tests {
         let out = Options { exclude: vec![dir.join("keep").to_string_lossy().into_owned()], ..opts.clone() };
         eng.reconfigure(out);
         wait(&eng, "excluded", &|| paths(&eng, "kept").is_empty() && paths(&eng, "*.html").len() == 2);
-        eng.reconfigure(opts);
+        eng.reconfigure(opts.clone());
         wait(&eng, "allowed again", &|| paths(&eng, "kept").len() == 1);
+
+        // The same by name, which also keeps new ones of that name out.
+        eng.reconfigure(Options { exclude: vec!["KEEP".into()], ..opts.clone() });
+        wait(&eng, "excluded by name", &|| paths(&eng, "kept").is_empty() && paths(&eng, "*.html").len() == 2);
+        std::fs::create_dir_all(dir.join("site").join("keep")).unwrap();
+        std::fs::write(dir.join("site").join("keep").join("kept2.html"), b"x").unwrap();
+        std::fs::write(dir.join("site").join("after.html"), b"x").unwrap();
+        wait(&eng, "a new one", &|| paths(&eng, "after.html").len() == 1 && paths(&eng, "kept2").is_empty());
+        eng.reconfigure(opts);
+        wait(&eng, "allowed again by name", &|| paths(&eng, "kept").len() == 2);
 
         // The missing folder, once it is there.
         std::fs::create_dir_all(&missing).unwrap();
@@ -1198,6 +1287,9 @@ mod tests {
 
     #[test]
     fn folder_containment() {
+        let walked = HashSet::from([r"d:\a\b".to_string()]);
+        assert!(covered(r"D:\A\b", &walked) && covered(r"D:\a\B\c\d", &walked) && covered(r"D:\a\b\", &walked));
+        assert!(!covered(r"D:\a", &walked) && !covered(r"D:\a\bc", &walked) && !covered(r"D:\a\b", &HashSet::new()));
         assert!(is_under(br"C:\Users\J", br"c:\users"));
         assert!(is_under(b"C:", b"c:"));
         assert!(!is_under(br"C:\Users2", br"C:\Users"));

@@ -849,6 +849,13 @@ pub fn read_via_service(volume: &str) -> io::Result<Scan> {
     read_via_pipe(PIPE, volume)
 }
 
+/// Is the service there to read a drive in seconds?
+pub fn service_there() -> bool {
+    let p: Vec<u16> = PIPE.encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated pipe name.
+    unsafe { windows_sys::Win32::System::Pipes::WaitNamedPipeW(p.as_ptr(), 1000) != 0 }
+}
+
 /// Asks the service for what is in a folder this user may not open.
 pub fn list_via_service(path: &[u8]) -> io::Result<Listing> {
     let path = std::str::from_utf8(path).map_err(|_| io::ErrorKind::InvalidInput)?;

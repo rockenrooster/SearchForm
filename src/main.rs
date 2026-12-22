@@ -115,6 +115,9 @@ fn main() {
     if has("--diag") {
         std::process::exit(diag(value("--diag").as_deref()));
     }
+    // `--in <folder>` (Explorer's menu): everything in that folder. (`"D:\"` arrives with its quote.)
+    let inside = value("--in").map(|f| format!("\"{}\\\" ", f.trim_end_matches(['"', '\\'])));
+    let search = value("--search").or_else(|| value("-s")).or(inside);
     // One SearchForm per user session: a second start brings the first one's window up (with its search).
     let name = wide(&format!("Local\\SearchForm.Instance{}", win::instance()));
     // SAFETY: a named mutex owned for the life of the process.
@@ -124,7 +127,7 @@ fn main() {
             if has("--autostart") || has("--updated") {
                 return;
             }
-            match value("--search").or_else(|| value("-s")) {
+            match search {
                 Some(q) => ui::send_search(h, &q),
                 None => unsafe {
                     PostMessageW(h, ui::WM_SHOW, 0, 0);
@@ -140,6 +143,6 @@ fn main() {
     }
     win::log(&format!("start {VERSION} {}", args.join(" ")));
     let hidden = has("--autostart") || has("--updated");
-    let code = ui::run(ui::Start { hidden, search: value("--search").or_else(|| value("-s")), updated: has("--updated") });
+    let code = ui::run(ui::Start { hidden, search, updated: has("--updated") });
     std::process::exit(code);
 }

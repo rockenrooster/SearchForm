@@ -3,7 +3,7 @@
 //!
 //! An order covers the entries that existed when it was built (`upto`). Entries added since, and entries whose
 //! size or date changed since (`stale`), are sorted per query and merged in, until a rebuild in the background
-//! takes them in.
+//! takes them in. The Path order of the base is its ids, and its Name order comes with its names.
 
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use super::{Bits, Index, cmp_name};
+use super::{Bits, Index, Names, cmp_name, cmp_nocase};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum SortKey {
@@ -53,7 +53,7 @@ impl SortKey {
 /// Entry ids in 3 bytes each (4 from 16.8 million entries on): the four orders are a fifth of the index.
 #[derive(Default, Clone, PartialEq, Debug)]
 pub struct Packed {
-    /// One byte longer than the ids, so that any id can be read as 4 bytes.
+    /// One byte longer than the ids, so that any id can be read as 4 bytes. Empty: the ids are 0, 1, 2...
     bytes: Vec<u8>,
     len: usize,
     wide: bool,
@@ -70,6 +70,11 @@ impl Packed {
         }
         bytes.push(0);
         Packed { bytes, len, wide }
+    }
+
+    /// 0, 1, 2... up to `len`.
+    pub fn counting(len: usize) -> Packed {
+        Packed { bytes: Vec::new(), len, wide: false }
     }
 
     /// From the index file: `len` ids in 3 (`wide`: 4) bytes each.
@@ -106,6 +111,9 @@ impl Packed {
 
     #[inline]
     pub fn get(&self, i: usize) -> u32 {
+        if self.bytes.is_empty() {
+            return i as u32;
+        }
         let p = i * self.width();
         let v = u32::from_le_bytes(self.bytes[p..p + 4].try_into().unwrap());
         if self.wide { v } else { v & 0xFF_FFFF }
@@ -117,7 +125,10 @@ impl Packed {
 
     /// `f` on each id of `range`, in order.
     #[inline]
-    fn each(&self, range: Range<usize>, mut f: impl FnMut(u32)) {
+    pub(super) fn each(&self, range: Range<usize>, mut f: impl FnMut(u32)) {
+        if self.bytes.is_empty() {
+            return range.for_each(|i| f(i as u32));
+        }
         let w = self.width();
         let bytes = &self.bytes[range.start * w..range.end * w];
         let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
@@ -168,12 +179,11 @@ pub struct Sorts {
 }
 
 impl Sorts {
-    /// After `compact`: entries are in path order already; the other orders are built later.
-    pub fn path_ordered(n: usize) -> Sorts {
-        Sorts {
-            path: Order { ids: Arc::new(Packed::new(0..n as u32, n)), upto: n as u32, stale: Bits::new(n) },
-            ..Default::default()
-        }
+    /// The orders a base comes with (see [`Index`]); the others are built later.
+    pub fn laid_out(names: &Names) -> Sorts {
+        let n = names.base();
+        let order = |ids| Order { ids, upto: n as u32, stale: Bits::new(n) };
+        Sorts { name: order(names.by_name().clone()), path: order(Arc::new(Packed::counting(n))), ..Default::default() }
     }
 
     pub fn touch_size(&mut self, e: usize) {
@@ -252,6 +262,8 @@ pub fn fold(idx: &Index, key: SortKey) -> Option<Order> {
     extra.extend((upto..n).filter(|&e| idx.alive.get(e)).map(|e| e as u32));
     let ids = if extra.is_empty() {
         main
+    } else if key == SortKey::Path && extra.len() > 1 << 16 {
+        path_order(idx) // (less work than building that many paths)
     } else {
         sort_ids(idx, &mut extra, key);
         merge(idx, key, &main, &extra)
@@ -260,7 +272,8 @@ pub fn fold(idx: &Index, key: SortKey) -> Option<Order> {
 }
 
 /// Every live entry, depth first, each folder's children by name.
-fn path_order(idx: &Index) -> Vec<u32> {
+pub(super) fn path_order(idx: &Index) -> Vec<u32> {
+    let base = idx.names.base() as u32;
     let mut out = Vec::with_capacity(idx.live);
     let mut roots: Vec<u32> = idx.roots.iter().map(|r| r.entry).filter(|&e| idx.is_alive(e)).collect();
     roots.sort_unstable_by(|&a, &b| cmp_name(idx.name(a), idx.name(b)));
@@ -270,8 +283,11 @@ fn path_order(idx: &Index) -> Vec<u32> {
         out.push(e);
         kids.clear();
         kids.extend(idx.children(e));
-        kids.sort_unstable_by(|&a, &b| cmp_name(idx.name(b), idx.name(a)));
-        stack.extend_from_slice(&kids);
+        // (The base's are in order already, and come before any added since.)
+        if kids.last().is_some_and(|&k| k >= base) {
+            kids.sort_unstable_by(|&a, &b| cmp_name(idx.name(a), idx.name(b)));
+        }
+        stack.extend(kids.iter().rev());
     }
     out
 }
@@ -279,6 +295,11 @@ fn path_order(idx: &Index) -> Vec<u32> {
 /// Extension (after the last dot, so `.gitignore` is one), lowercase-compared; folders have none.
 pub fn ext_of(name: &[u8]) -> &[u8] {
     memchr::memrchr(b'.', name).map_or(b"", |i| &name[i + 1..])
+}
+
+/// What entry `e` goes by when sorted by extension.
+fn ext(idx: &Index, e: u32) -> &[u8] {
+    if idx.is_dir(e) { b"" } else { ext_of(idx.name(e)) }
 }
 
 /// `C:\a b` vs `C:\a\b`: comparing paths a component at a time is comparing bytes with `\` lowest.
@@ -300,10 +321,7 @@ fn cmp_by(idx: &Index, key: SortKey, a: u32, b: u32) -> Ordering {
         SortKey::Ctime => idx.ctime[i].cmp(&idx.ctime[j]).then_with(tie),
         SortKey::Attr => idx.attr(a).cmp(&idx.attr(b)).then_with(tie),
         SortKey::Ext => {
-            let (na, nb) = (idx.name(a), idx.name(b));
-            let ea = if idx.is_dir(a) { &b""[..] } else { ext_of(na) };
-            let eb = if idx.is_dir(b) { &b""[..] } else { ext_of(nb) };
-            cmp_name(ea, eb).then_with(|| cmp_name(na, nb)).then_with(tie)
+            cmp_nocase(ext(idx, a), ext(idx, b)).then_with(|| cmp_by(idx, SortKey::Name, a, b))
         }
         SortKey::Path => {
             let (mut ka, mut kb) = (Vec::new(), Vec::new());
@@ -344,15 +362,42 @@ fn sort_by<K: Ord + Copy + Send + Sync>(ids: &mut [u32], key: impl Fn(u32) -> K 
     if ids.len() > 1 << 20 {
         return ids.par_sort_unstable_by_key(|&e| (key(e), e));
     }
-    let mut keyed: Vec<(K, u32)> = ids.par_iter().map(|&e| (key(e), e)).collect();
+    let mut keyed: Vec<(K, u32)> = ids.par_iter().with_min_len(4096).map(|&e| (key(e), e)).collect();
     keyed.par_sort_unstable();
     for (d, (_, e)) in ids.iter_mut().zip(keyed) {
         *d = e;
     }
 }
 
-/// Sorts entry ids by `key` (ascending), in parallel.
+/// Sorts entry ids, in increasing order till now, by `key` (ascending), in parallel.
 pub fn sort_ids(idx: &Index, ids: &mut [u32], key: SortKey) {
+    debug_assert!(ids.is_sorted());
+    if matches!(key, SortKey::Name | SortKey::Path | SortKey::Ext) {
+        // Those of the base are sorted without reading their names; the others are put in between.
+        let (laid_out, added) = ids.split_at_mut(ids.partition_point(|&e| (e as usize) < idx.names.base()));
+        if !laid_out.is_empty() {
+            let of = |e: u32| idx.names.of().get(e as usize);
+            match key {
+                SortKey::Name => sort_by(laid_out, of),
+                SortKey::Ext => {
+                    // The first eight bytes of the extension settle most comparisons, the name's number the rest.
+                    let mut keyed: Vec<(u64, u32, u32)> = laid_out.par_iter().map(|&e| (prefix_key(ext(idx, e)), of(e), e)).collect();
+                    keyed.par_sort_unstable_by(|x, y| {
+                        let long = || if x.0 as u8 == 0 { Ordering::Equal } else { cmp_nocase(ext(idx, x.2), ext(idx, y.2)) };
+                        x.0.cmp(&y.0).then_with(long).then_with(|| (x.1, x.2).cmp(&(y.1, y.2)))
+                    });
+                    laid_out.iter_mut().zip(keyed).for_each(|(d, k)| *d = k.2);
+                }
+                _ => {} // Path: laid out in it
+            }
+            if !added.is_empty() {
+                sort_ids(idx, added, key);
+                let all = merge(idx, key, laid_out, added);
+                ids.copy_from_slice(&all);
+            }
+            return;
+        }
+    }
     match key {
         SortKey::Size => sort_by(ids, |e| idx.size(e)),
         SortKey::Mtime => sort_by(ids, |e| idx.mtime[e as usize]),
@@ -513,9 +558,16 @@ pub fn ordered_for_search(idx: &Index, hits: &Bits, key: SortKey, desc: bool) ->
 fn order_hits(idx: &Index, hits: &Bits, key: SortKey, desc: bool, limit: usize) -> Ids {
     let n = idx.len();
     let k = hits.count();
-    let later = || Ids::own(hits.iter().map(|e| e as u32).collect(), desc, true);
+    // More than this are taken out of the presorted order in one walk over it; fewer are sorted faster (measured).
+    let few = 4096 + n / if key == SortKey::Path { 256 } else { 64 };
+    let all = || {
+        let mut ids = Vec::with_capacity(k);
+        ids.extend(hits.iter().map(|e| e as u32));
+        ids
+    };
+    let later = || Ids::own(all(), desc, true);
     let v = match idx.sorts.get(key) {
-        Some(order) if k > 4096 + n / 256 => {
+        Some(order) if k > few => {
             let upto = order.upto as usize;
             let clean = upto == n && !order.stale.any();
             if clean && k == order.ids.len() && k == idx.live {
@@ -542,7 +594,7 @@ fn order_hits(idx: &Index, hits: &Bits, key: SortKey, desc: bool, limit: usize) 
         }
         None if k > limit && PRESORTED.contains(&key) => return later(),
         _ => {
-            let mut ids: Vec<u32> = hits.iter().map(|e| e as u32).collect();
+            let mut ids = all();
             sort_ids(idx, &mut ids, key);
             ids
         }
@@ -636,6 +688,20 @@ mod tests {
         assert_eq!(x.path(by_path[1]), r"C:\Users");
         assert_eq!(x.path(by_path[2]), r"C:\Users\a.TXT");
         assert_eq!(x.path(by_path[3]), r"C:\Users\b.txt");
+    }
+
+    #[test]
+    fn by_extension_in_any_case() {
+        let mut x = Index::new();
+        let r = x.add_root("C:", meta_dir());
+        for name in ["b.JPG", "c.jpg", "a.jpg", "d", "e.jpgx", "f.longextension2", "g.LongExtension1", "h.longextension1"] {
+            x.push(r, name.as_bytes(), meta_file(1, 1));
+        }
+        x.push(r, b"folder.jpg", meta_dir());
+        let want = ["C:", "d", "folder.jpg", "a.jpg", "b.JPG", "c.jpg", "e.jpgx", "g.LongExtension1", "h.longextension1", "f.longextension2"];
+        for x in [x.compacted(), x] {
+            assert_eq!(names(&x, &ordered(&x, &Bits::ones(x.len()), SortKey::Ext, false).to_vec()), want);
+        }
     }
 
     #[test]

@@ -31,7 +31,7 @@ fn build(root: &str, threads: usize) -> Index {
         walked,
         added,
         t3.elapsed(),
-        idx.names.len() >> 20
+        (idx.names.uniq.bytes.len() + idx.names.tail.bytes.len()) >> 20
     );
     idx
 }
@@ -204,7 +204,7 @@ fn main() {
             eprintln!("start: {} MB", private_mb());
             let t = Instant::now();
             let mut idx = store::load(std::path::Path::new(&args[1])).unwrap();
-            eprintln!("loaded {} entries ({} live) in {:.2?}: {} MB; names {} MB", idx.len(), idx.live, t.elapsed(), private_mb(), idx.names.len() >> 20);
+            eprintln!("loaded {} entries ({} live) in {:.2?}: {} MB; names {} MB", idx.len(), idx.live, t.elapsed(), private_mb(), (idx.names.uniq.bytes.len() + idx.names.tail.bytes.len()) >> 20);
             let t = Instant::now();
             idx.compact();
             eprintln!("compacted in {:.2?}: {} MB", t.elapsed(), private_mb());
@@ -223,8 +223,13 @@ fn main() {
             //   probe measure <index.db> <copy.db> "query" "query@size" "query@date" "query@path" ...
             use searchform::index::store;
             let t = Instant::now();
-            let idx = store::load(std::path::Path::new(&args[1])).unwrap();
+            let mut idx = store::load(std::path::Path::new(&args[1])).unwrap();
             eprintln!("load {:.2?}: {} entries ({} live), private {} MB", t.elapsed(), idx.len(), idx.live, private_mb());
+            if idx.wasteful() {
+                let t = Instant::now();
+                idx.compact(); // (as every start does)
+                eprintln!("compact {:.2?}: private {} MB", t.elapsed(), private_mb());
+            }
             let searches = |idx: &Index, label: &str| {
                 for spec in &args[3..] {
                     let (q, key, desc) = match spec.rsplit_once('@') {

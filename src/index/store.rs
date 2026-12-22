@@ -1,8 +1,8 @@
 //! The index on disk (`%LOCALAPPDATA%\SearchForm\index.db`), so a start is one read instead of a rescan. The
 //! columns are written as they are in memory, behind a header with the roots and their change journals'
 //! positions, so the next start catches up on whatever changed while SearchForm wasn't running. The names are
-//! written front-coded: each as the number of bytes it shares with the name before it, then the rest (a quarter
-//! smaller: files in a folder are often numbered or dated).
+//! written front-coded: each as the number of bytes it shares with the name before it, then the rest (which halves
+//! those of the base, as they are in order).
 //!
 //! Written to a temporary file that then replaces the old one: a crash mid-save leaves the previous index.
 
@@ -14,15 +14,20 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use super::letters::Plain;
-use super::sort::{Order, PRESORTED, Packed, SortKey};
-use super::{BIG, Bits, Index, NONE, ODD, Root, Source, name_room, room, secs};
+use super::names::List;
+use super::sort::{Order, Packed, SortKey, Sorts};
+use super::{BIG, Bits, Index, Kids, NONE, Names, ODD, Root, Source, name_room, room, secs};
 
 const MAGIC: &[u8; 8] = b"SFINDEX\x01";
 /// 2: the presorted orders are saved too (1 had none: they were sorted at every start).
 /// 3: narrow columns, front-coded names and packed orders (older ones are converted when loaded).
 /// 4: the same, kept by a version that misses nothing it knows of. Those before 0.1.0.3 could miss changes for good, so
 /// an index of theirs is used as it is while every drive is read once more.
-const FORMAT: u32 = 4;
+/// 5: the names of the base once each, and which one each entry has; no Name and Path order (they come with that).
+const FORMAT: u32 = 5;
+/// The orders in a file: all four up to format 4 (from 2 on), those that aren't clear from the base since.
+const ORDERS: [SortKey; 2] = [SortKey::Size, SortKey::Mtime];
+const ORDERS_4: [SortKey; 4] = [SortKey::Name, SortKey::Path, SortKey::Size, SortKey::Mtime];
 const END: &[u8; 8] = b"SFEND\x00\x00\x01";
 /// Names per block of the front-coded names: each is decoded on its own, so a load decodes them in parallel.
 const BLOCK: usize = 1 << 12;
@@ -40,12 +45,6 @@ fn read_column<T: Copy + Default>(r: &mut impl Read, n: usize, spare: usize) -> 
     r.read_exact(bytes)?;
     v.truncate(n);
     Ok(v)
-}
-
-fn none_column(n: usize) -> Vec<u32> {
-    let mut v = vec![NONE; n + room(n)];
-    v.truncate(n);
-    v
 }
 
 fn put_str(w: &mut impl Write, s: &str) -> io::Result<()> {
@@ -85,11 +84,12 @@ fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("index file: {what}"))
 }
 
-fn write_header(w: &mut impl Write, idx: &Index, format: u32) -> io::Result<()> {
+/// `names`: how long the names are (from format 5 on, those after the base).
+fn write_header(w: &mut impl Write, idx: &Index, format: u32, names: u64) -> io::Result<()> {
     w.write_all(MAGIC)?;
     w.write_all(&format.to_le_bytes())?;
     w.write_all(&(idx.len() as u64).to_le_bytes())?;
-    w.write_all(&(idx.names.len() as u64).to_le_bytes())?;
+    w.write_all(&names.to_le_bytes())?;
     w.write_all(&(idx.roots.len() as u32).to_le_bytes())?;
     for r in &idx.roots {
         w.write_all(&r.entry.to_le_bytes())?;
@@ -114,8 +114,14 @@ pub fn save(idx: &Index, path: &Path) -> io::Result<()> {
     {
         let mut w = BufWriter::with_capacity(4 << 20, File::create(&tmp)?);
         let n = idx.len();
-        write_header(&mut w, idx, FORMAT)?;
-        write_names(&mut w, &idx.names)?;
+        let names = &idx.names;
+        write_header(&mut w, idx, FORMAT, names.tail.bytes.len() as u64)?;
+        for v in [names.base(), names.uniq.len(), names.uniq.bytes.len()] {
+            w.write_all(&(v as u64).to_le_bytes())?;
+        }
+        write_names(&mut w, &names.uniq.bytes)?;
+        write_packed(&mut w, names.of())?;
+        write_names(&mut w, &names.tail.bytes)?;
         w.write_all(bytes_of(&idx.parent))?;
         w.write_all(bytes_of(&idx.sizes))?;
         write_pairs(&mut w, idx.big.iter().map(|(&e, &v)| (e, v)))?;
@@ -127,13 +133,11 @@ pub fn save(idx: &Index, path: &Path) -> io::Result<()> {
         write_pairs(&mut w, idx.attr_odd.iter().map(|(&e, &v)| (e, v as u64)))?;
         w.write_all(bytes_of(idx.alive.words()))?;
         // Clean orders only (the engine folds them before saving); a missing one is built after loading.
-        for key in PRESORTED {
+        for key in ORDERS {
             match idx.sorts.get(key).filter(|o| o.upto as usize == n && !o.stale.any()) {
                 Some(o) => {
-                    let (bytes, wide) = o.ids.as_bytes();
-                    w.write_all(&[1, wide as u8])?;
-                    w.write_all(&(o.ids.len() as u64).to_le_bytes())?;
-                    w.write_all(bytes)?;
+                    w.write_all(&[1])?;
+                    write_packed(&mut w, &o.ids)?;
                 }
                 None => w.write_all(&[0])?,
             }
@@ -142,6 +146,23 @@ pub fn save(idx: &Index, path: &Path) -> io::Result<()> {
         w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     }
     std::fs::rename(&tmp, path)
+}
+
+fn write_packed(w: &mut impl Write, ids: &Packed) -> io::Result<()> {
+    let (bytes, wide) = ids.as_bytes();
+    w.write_all(&[wide as u8])?;
+    w.write_all(&(ids.len() as u64).to_le_bytes())?;
+    w.write_all(bytes)
+}
+
+/// Undoes [`write_packed`]; there can't be more than `most`.
+fn read_packed(r: &mut impl Read, most: usize) -> io::Result<Packed> {
+    let wide = get_bool(r)?;
+    let len = get_u64(r)? as usize;
+    if len > most {
+        return Err(bad("too many numbers"));
+    }
+    Packed::read(r, len, wide)
 }
 
 /// Entry and value pairs, by entry (the few sizes and attributes kept outside their columns).
@@ -198,23 +219,22 @@ fn write_names(w: &mut impl Write, names: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Undoes [`write_names`]; also returns where each name starts, and the names with letters that count as others.
-/// `size`: the file's length.
-fn read_names(r: &mut impl Read, n: usize, len: usize, size: u64) -> io::Result<(Vec<u8>, Vec<u32>, Plain)> {
+/// Undoes [`write_names`]: `n` names of `len` bytes. `size`: the file's length.
+fn read_names(r: &mut impl Read, n: usize, len: usize, size: u64) -> io::Result<List> {
     let rests = get_u64(r)? as usize;
     let mut table: Vec<u64> = read_column(r, 2 * n.div_ceil(BLOCK), 2)?;
     table.extend([rests as u64, len as u64]);
     let shared: Vec<u8> = read_column(r, n, 0)?;
     let total = shared.iter().map(|&k| k as u64).sum::<u64>() + 1 + rests as u64;
     let ordered = |i: usize| table.iter().skip(i).step_by(2).is_sorted();
-    if rests as u64 > size || total != len as u64 || table[..2] != [0, 1] && n > 0 || !ordered(0) || !ordered(1) {
+    if len == 0 || rests as u64 > size || total != len as u64 || table[..2] != [0, 1] && n > 0 || !ordered(0) || !ordered(1) {
         return Err(bad("names"));
     }
     let mut from = vec![0u8; rests];
     r.read_exact(&mut from)?;
-    let mut names = vec![0u8; len + name_room(len)];
+    let mut names = vec![0u8; len];
     names[0] = b'\n';
-    let mut starts = vec![0u32; n + room(n)];
+    let mut starts = vec![0u32; n];
     // Each block's rests and counts, and the parts of `names` and `starts` it fills.
     let mut blocks = Vec::with_capacity(table.len() / 2);
     let mut spare = &mut names[1..len];
@@ -230,9 +250,7 @@ fn read_names(r: &mut impl Read, n: usize, len: usize, size: u64) -> io::Result<
         .collect();
     let mut plain = Plain::default();
     found.ok_or_else(|| bad("names"))?.into_iter().for_each(|p| plain.append(&p, 0));
-    names.truncate(len);
-    starts.truncate(n);
-    Ok((names, starts, plain))
+    Ok(List { bytes: names, at: starts, plain })
 }
 
 /// One block's names into `out` (which starts at `base` in the names buffer); false if it is damaged.
@@ -299,8 +317,23 @@ fn read(r: &mut impl Read, size: u64) -> io::Result<Index> {
         roots.push(Root { entry, path, sources, pool: pool[0] != 0 });
     }
     let mut idx = Index { roots, changes: 1, epoch: 1, ..Default::default() };
+    let mut tail = List::default();
+    if format >= 5 {
+        let (base, different, len) = (get_u64(r)? as usize, get_u64(r)? as usize, get_u64(r)? as usize);
+        if base > n || different > base || len > u32::MAX as usize {
+            return Err(bad("too many names"));
+        }
+        let uniq = read_names(r, different, len, size)?;
+        let of = read_packed(r, base)?;
+        tail = read_names(r, n - base, names_len, size)?;
+        if of.len() != base {
+            return Err(bad("names"));
+        }
+        idx.names = Names::loaded(uniq, of, std::mem::take(&mut tail)).ok_or_else(|| bad("names"))?;
+    } else if format >= 3 {
+        tail = read_names(r, n, names_len, size)?;
+    }
     if format >= 3 {
-        (idx.names, idx.name_off, idx.plain) = read_names(r, n, names_len, size)?;
         idx.parent = read_column(r, n, room(n))?;
         idx.sizes = read_column(r, n, room(n))?;
         idx.big = read_pairs(r, n)?.into_iter().collect();
@@ -321,7 +354,7 @@ fn read(r: &mut impl Read, size: u64) -> io::Result<Index> {
         }
     } else {
         // Before format 3: 8-byte sizes and dates, 4-byte attributes, plain names and orders.
-        idx.names = read_column(r, names_len, name_room(names_len))?;
+        tail.bytes = read_column(r, names_len, name_room(names_len))?;
         idx.parent = read_column(r, n, room(n))?;
         let size: Vec<u64> = read_column(r, n, 0)?;
         idx.sizes = Vec::with_capacity(n + room(n));
@@ -339,26 +372,26 @@ fn read(r: &mut impl Read, size: u64) -> io::Result<Index> {
     }
     let words: Vec<u64> = read_column(r, n.div_ceil(64), 0)?;
     let mut orders = Vec::new();
-    if format >= 2 {
-        for key in PRESORTED {
-            let mut present = [0u8];
-            r.read_exact(&mut present)?;
-            if present[0] == 1 {
-                let wide = if format >= 3 { get_bool(r)? } else { true };
+    let keys = match format {
+        1 => &[][..],
+        2..=4 => &ORDERS_4[..],
+        _ => &ORDERS[..],
+    };
+    for &key in keys {
+        if get_bool(r)? {
+            let ids = if format >= 3 {
+                read_packed(r, n)?
+            } else {
                 let len = get_u64(r)? as usize;
                 if len > n {
                     return Err(bad("order too long"));
                 }
-                let ids = if format >= 3 {
-                    Packed::read(r, len, wide)?
-                } else {
-                    let ids: Vec<u32> = read_column(r, len, 0)?;
-                    Packed::new(ids.into_iter(), n)
-                };
-                // (A Path order from before format 3 may have the drives in the order they were read: built anew.)
-                if format >= 3 || key != SortKey::Path {
-                    orders.push((key, Order { ids: Arc::new(ids), upto: n as u32, stale: Bits::new(n) }));
-                }
+                let ids: Vec<u32> = read_column(r, len, 0)?;
+                Packed::new(ids.into_iter(), n)
+            };
+            // (A Path order from before format 3 may have the drives in the order they were read: built anew.)
+            if format >= 3 || key != SortKey::Path {
+                orders.push((key, Order { ids: Arc::new(ids), upto: n as u32, stale: Bits::new(n) }));
             }
         }
     }
@@ -371,44 +404,44 @@ fn read(r: &mut impl Read, size: u64) -> io::Result<Index> {
         return Err(bad("truncated"));
     }
 
-    // Name offsets: each name starts after a '\n'.
     if format < 3 {
-        let names = &idx.names;
+        // Each name starts after a '\n'.
+        let names = &tail.bytes;
         if names.first() != Some(&b'\n') || names.last() != Some(&b'\n') {
             return Err(bad("names"));
         }
-        idx.name_off = Vec::with_capacity(n + room(n));
-        idx.name_off.extend(memchr::memchr_iter(b'\n', &names[..names.len() - 1]).map(|p| p as u32 + 1));
-        if idx.name_off.len() != n {
+        tail.at = memchr::memchr_iter(b'\n', &names[..names.len() - 1]).map(|p| p as u32 + 1).collect();
+        if tail.at.len() != n {
             return Err(bad("name count"));
         }
-        idx.plain = Plain::find(0, &idx.names[1..]);
+        tail.plain = Plain::find(0, &names[1..]);
+    }
+    if format < 5 {
+        idx.names.tail = tail; // no base yet: the first compaction, right after this, makes one
     }
     idx.alive = Bits::new(n);
     idx.alive.words_mut().copy_from_slice(&words);
     idx.alive.resize(n);
-    idx.first_child = none_column(n);
-    idx.next_sibling = none_column(n);
-    // Child lists (in id order) and the live count; a parent link that doesn't point backwards is damage.
-    for e in (0..n).rev() {
-        let p = idx.parent[e];
-        if p != NONE && p as usize >= e {
-            return Err(bad("parent order"));
-        }
-        if idx.alive.get(e) {
-            idx.live += 1;
-            if p != NONE {
-                idx.next_sibling[e] = idx.first_child[p as usize];
-                idx.first_child[p as usize] = e as u32;
-            }
-        }
+    if idx.parent.iter().enumerate().any(|(e, &p)| p != NONE && p as usize >= e) {
+        return Err(bad("parent order"));
+    }
+    idx.live = idx.alive.count();
+    let base = idx.names.base();
+    idx.kids = Kids::laid_out(&idx.parent[..base]).ok_or_else(|| bad("layout"))?;
+    idx.kids.latest = vec![NONE; n - base];
+    idx.kids.before = vec![NONE; n - base];
+    for e in base..n {
+        idx.kids.link(e as u32, idx.parent[e], base as u32);
+    }
+    if base > 0 {
+        idx.sorts = Sorts::laid_out(&idx.names);
     }
     idx.sorts.install(orders);
     Ok(idx)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::index::Meta;
     use crate::index::tests::*;
@@ -429,9 +462,8 @@ mod tests {
         assert_eq!(y.len(), x.len());
         assert_eq!(y.live, x.live);
         assert_eq!(y.roots, x.roots);
-        assert_eq!(y.names, x.names);
-        assert_eq!(y.name_off, x.name_off);
-        assert_eq!(y.plain.of(cafe), Some(&b"\ncafe.mp3\n"[..]));
+        let (list, i) = y.names.place(cafe as usize);
+        assert_eq!(list.plain.of(i as u32), Some(&b"\ncafe.mp3\n"[..]));
         assert_same(&y, &x);
         assert!(y.lookup(r"C:\Windows\win.ini").is_none());
         assert_eq!(y.path(y.lookup(r"c:\windows\system32\notepad.exe").unwrap()), r"C:\Windows\System32\notepad.exe");
@@ -451,7 +483,7 @@ mod tests {
         save(&x, &path).unwrap();
         let mut y = load(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        for key in sort::PRESORTED {
+        for key in ORDERS {
             assert_eq!(y.sorts.get(key).unwrap().ids, x.sorts.get(key).unwrap().ids, "{key:?} loaded");
         }
         y.compact();
@@ -462,6 +494,15 @@ mod tests {
             assert_eq!(y.sorts.get(key).expect("kept through compaction").ids.iter().collect::<Vec<_>>(), slow, "{key:?} compacted");
         }
         assert_eq!(y.path(y.sorts.get(SortKey::Name).unwrap().ids.get(0)), r"C:\Users\a.TXT");
+    }
+
+    /// The index saved and loaded again.
+    pub fn reloaded(x: &Index) -> Index {
+        let path = temp(&format!("again-{:?}", std::thread::current().id()));
+        save(x, &path).unwrap();
+        let y = load(&path);
+        let _ = std::fs::remove_file(&path);
+        y.unwrap()
     }
 
     fn temp(what: &str) -> std::path::PathBuf {
@@ -476,43 +517,72 @@ mod tests {
         assert_eq!((&y.big, &y.attr_odd), (&x.big, &x.attr_odd));
     }
 
-    /// The file versions up to 0.1.0.1 wrote: an update must not throw the index away.
+    /// A file as earlier versions wrote it: up to 0.1.0.1 format 2, 0.1.0.2 format 3 and 0.1.0.3 format 4.
+    fn earlier(x: &Index, format: u32) -> Vec<u8> {
+        let (mut w, n, names) = (Vec::new(), x.len() as u32, &x.names.tail.bytes);
+        write_header(&mut w, x, format, names.len() as u64).unwrap();
+        if format < 3 {
+            w.extend_from_slice(names);
+            w.extend_from_slice(bytes_of(&x.parent));
+            for col in [|m: Meta| m.size, |m: Meta| m.mtime, |m: Meta| m.ctime] {
+                w.extend_from_slice(bytes_of(&(0..n).map(|e| col(x.meta(e))).collect::<Vec<u64>>()));
+            }
+            w.extend_from_slice(bytes_of(&(0..n).map(|e| x.attr(e)).collect::<Vec<u32>>()));
+        } else {
+            write_names(&mut w, names).unwrap();
+            for c in [&x.parent, &x.sizes] {
+                w.extend_from_slice(bytes_of(c));
+            }
+            write_pairs(&mut w, x.big.iter().map(|(&e, &v)| (e, v))).unwrap();
+            for c in [&x.mtime, &x.ctime] {
+                w.extend_from_slice(bytes_of(c));
+            }
+            w.extend_from_slice(&(x.attr_sets.len() as u32).to_le_bytes());
+            w.extend_from_slice(bytes_of(&x.attr_sets));
+            w.extend_from_slice(&x.attr_ix);
+            write_pairs(&mut w, x.attr_odd.iter().map(|(&e, &v)| (e, v as u64))).unwrap();
+        }
+        w.extend_from_slice(bytes_of(x.alive.words()));
+        for key in ORDERS_4 {
+            let ids = &x.sorts.get(key).unwrap().ids;
+            w.push(1);
+            if format < 3 {
+                w.extend_from_slice(&(ids.len() as u64).to_le_bytes());
+                w.extend_from_slice(bytes_of(&ids.iter().collect::<Vec<u32>>()));
+            } else {
+                write_packed(&mut w, ids).unwrap();
+            }
+        }
+        w.extend_from_slice(END);
+        w
+    }
+
+    /// An update must not throw the index away.
     #[test]
-    fn the_previous_format_is_converted() {
+    fn earlier_formats_are_converted() {
         let mut x = sample();
         x.roots[0].sources.push(Source { volume: r"\\?\Volume{x}\".into(), prefix: String::new(), journal_id: 7, next_usn: 99 });
         let music = x.lookup(r"D:\Music").unwrap();
         x.push(music, b"album.iso", Meta { size: 6 << 30, attr: 0x21, ..meta_file(0, 1_700_000_000) });
-        x.sorts.install(crate::index::sort::build(&x, &PRESORTED));
-        let n = x.len() as u32;
-        let mut w = Vec::new();
-        write_header(&mut w, &x, 2).unwrap();
-        w.extend_from_slice(&x.names);
-        w.extend_from_slice(bytes_of(&x.parent));
-        for col in [|m: Meta| m.size, |m: Meta| m.mtime, |m: Meta| m.ctime] {
-            w.extend_from_slice(bytes_of(&(0..n).map(|e| col(x.meta(e))).collect::<Vec<u64>>()));
+        let gone = x.push(music, b"gone.mp3", meta_file(1, 1));
+        x.kill(gone);
+        x.sorts.install(crate::index::sort::build(&x, &ORDERS_4));
+        for format in 2..=4 {
+            let w = earlier(&x, format);
+            let mut y = read(&mut &w[..], w.len() as u64).unwrap();
+            assert_same(&y, &x);
+            assert_eq!(y.roots[0].sources.is_empty(), format < 4, "read once more");
+            for key in ORDERS_4 {
+                match y.sorts.get(key) {
+                    Some(o) => assert_eq!(o.ids, x.sorts.get(key).unwrap().ids, "{key:?}"),
+                    None => assert!(format < 3 && key == SortKey::Path, "built anew"),
+                }
+            }
+            // Laid out anew, as every start does with an old one: the same files, each name once.
+            y.compact();
+            assert_eq!((y.len(), y.names.base(), y.live), (x.live, x.live, x.live));
+            assert!((0..y.len() as u32).all(|e| y.meta(e) == x.meta(x.lookup(&y.path(e)).unwrap())), "format {format}");
         }
-        w.extend_from_slice(bytes_of(&(0..n).map(|e| x.attr(e)).collect::<Vec<u32>>()));
-        w.extend_from_slice(bytes_of(x.alive.words()));
-        for key in PRESORTED {
-            let ids: Vec<u32> = x.sorts.get(key).unwrap().ids.iter().collect();
-            w.push(1);
-            w.extend_from_slice(&(ids.len() as u64).to_le_bytes());
-            w.extend_from_slice(bytes_of(&ids));
-        }
-        w.extend_from_slice(END);
-        let path = temp("v2");
-        std::fs::write(&path, w).unwrap();
-        let y = load(&path);
-        let _ = std::fs::remove_file(&path);
-        let y = y.unwrap();
-        assert_same(&y, &x);
-        assert!(y.roots[0].sources.is_empty(), "read once more");
-        assert_eq!(y.size(0), x.size(0));
-        for key in [SortKey::Name, SortKey::Size, SortKey::Mtime] {
-            assert_eq!(y.sorts.get(key).unwrap().ids, x.sorts.get(key).unwrap().ids, "{key:?}");
-        }
-        assert!(y.sorts.get(SortKey::Path).is_none(), "built anew");
     }
 
     #[test]
@@ -530,11 +600,11 @@ mod tests {
             });
             let mut w = Vec::new();
             write_names(&mut w, &raw).unwrap();
-            let (back, starts, plain) = read_names(&mut w.as_slice(), names.len(), raw.len(), w.len() as u64).unwrap();
-            assert_eq!(back, raw);
-            assert_eq!(plain.ids().iter().map(|&e| names[e as usize].as_str()).collect::<Vec<_>>(), names.iter().filter(|n| !n.is_ascii()).collect::<Vec<_>>());
+            let back = read_names(&mut w.as_slice(), names.len(), raw.len(), w.len() as u64).unwrap();
+            assert_eq!(back.bytes, raw);
+            assert_eq!(back.plain.ids().iter().map(|&e| names[e as usize].as_str()).collect::<Vec<_>>(), names.iter().filter(|n| !n.is_ascii()).collect::<Vec<_>>());
             let mut at = 1;
-            for (name, &start) in names.iter().zip(&starts) {
+            for (name, &start) in names.iter().zip(&back.at) {
                 assert_eq!(start, at);
                 at += name.len() as u32 + 1;
             }
@@ -552,7 +622,9 @@ mod tests {
     #[test]
     fn a_damaged_file_is_an_error() {
         let mut x = sample();
-        x.sorts.install(crate::index::sort::build(&x, &PRESORTED));
+        x.sorts.install(crate::index::sort::build(&x, &ORDERS));
+        x.compact(); // (with a base, and entries after it)
+        x.push(0, b"later.txt", meta_file(3, 3));
         let path = temp("damaged");
         save(&x, &path).unwrap();
         let good = std::fs::read(&path).unwrap();

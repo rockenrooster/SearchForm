@@ -24,6 +24,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::OleInitialize;
+use windows_sys::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows_sys::Win32::UI::Controls::{
     ICC_HOTKEY_CLASS, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
     LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVIF_STATE, LVM_ENSUREVISIBLE, LVM_GETNEXTITEM,
@@ -31,7 +32,7 @@ use windows_sys::Win32::UI::Controls::{
     LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, LVN_ODFINDITEMW,
     LVNI_FOCUSED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP, LVS_OWNERDATA, LVS_REPORT,
     LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, LVSIL_SMALL, NM_CUSTOMDRAW,
-    LVM_GETSELECTEDCOUNT, LVM_SETSELECTIONMARK, NM_CLICK, NMHDR, NMLISTVIEW, NMLVDISPINFOW, EM_GETSEL, EM_REPLACESEL, EM_SETCUEBANNER, EM_SETSEL,
+    LVM_EDITLABELW, LVM_GETEDITCONTROL, LVN_BEGINLABELEDITW, LVN_ENDLABELEDITW, LVS_EDITLABELS, LVM_GETSELECTEDCOUNT, LVM_SETSELECTIONMARK, NM_CLICK, NMHDR, NMLISTVIEW, NMLVDISPINFOW, EM_GETSEL, EM_REPLACESEL, EM_SETCUEBANNER, EM_SETSEL,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -58,6 +59,8 @@ use theme::{Metrics, Theme};
 
 pub const WM_RESULTS: u32 = WM_APP + 2;
 pub const WM_ENGINE: u32 = WM_APP + 3;
+/// A boxed String to show in a message box.
+const WM_TELL: u32 = WM_APP + 9;
 pub const WM_SHOW: u32 = WM_APP + 4;
 pub const WM_QUIT_APP: u32 = WM_APP + 5;
 pub const WM_UPDATE: u32 = WM_APP + 6;
@@ -177,6 +180,8 @@ pub struct App {
     clicked: Option<Instant>,
     /// Enter was pressed before the results of what was typed came: the command to run once they are there.
     pending: Option<u32>,
+    /// The file whose name is being edited in the list, which stays as it is until that is done.
+    renaming: Option<String>,
     edit_brush: windows_sys::Win32::Graphics::Gdi::HBRUSH,
     pub update: Option<crate::update::UpdateCheckResult>,
     menus: menu::Dynamic,
@@ -231,8 +236,14 @@ impl App {
         self.shown.as_ref() == Some(&self.query()) && self.results.epoch == self.engine.index.read().unwrap_or_else(|p| p.into_inner()).epoch
     }
 
+    /// Is this one of the indexed drives (or an added folder), and is it a folder?
+    fn kind_of(&self, path: &str) -> (bool, bool) {
+        let idx = self.engine.index.read().unwrap_or_else(|p| p.into_inner());
+        idx.lookup(path).map_or((false, false), |e| (idx.parent[e as usize] == searchform::index::NONE, idx.is_dir(e)))
+    }
+
     fn on_results(&mut self, seq: u64, q: Query, r: Results) {
-        if seq != self.seq {
+        if seq != self.seq || self.renaming.is_some() {
             return;
         }
         let same = self.shown.as_ref() == Some(&q);
@@ -671,6 +682,9 @@ const ID_COPY_PATH: u32 = 3;
 const ID_COPY_NAME: u32 = 4;
 const ID_COPY_FILES: u32 = 5;
 const ID_PROPERTIES: u32 = 6;
+const ID_RENAME: u32 = 7;
+const ID_EXCLUDE: u32 = 8;
+const ID_DISKS: u32 = 9;
 
 fn context_menu(hwnd: HWND, at_cursor: bool) {
     let Some((paths, list)) = with_app(|a| (a.selected_paths(), a.list)) else { return };
@@ -690,13 +704,25 @@ fn context_menu(hwnd: HWND, at_cursor: bool) {
             windows_sys::Win32::Graphics::Gdi::ClientToScreen(list, &mut pt);
         }
     }
-    let ours: Vec<(u32, &str)> = vec![
+    let mut ours: Vec<(u32, &str)> = vec![
         (ID_OPEN, "&Open"),
         (ID_REVEAL, "Open &path\tCtrl+Enter"),
         (ID_COPY_PATH, "Copy full &path\tCtrl+Shift+C"),
         (ID_COPY_NAME, "Copy &name"),
         (ID_COPY_FILES, "&Copy\tCtrl+C"),
     ];
+    if let [path] = &paths[..] {
+        let (root, dir) = with_app(|a| a.kind_of(path)).unwrap_or_default();
+        if !root {
+            ours.push((ID_RENAME, "Rena&me\tF2"));
+            if dir {
+                ours.push((ID_EXCLUDE, "E&xclude this folder from the index…"));
+            }
+        }
+        if pool_of(path).is_some() {
+            ours.push((ID_DISKS, "Which pool &disk is it on?"));
+        }
+    }
     if let Some(id) = shell::context_menu(hwnd, &paths, pt, &ours, key_down(VK_SHIFT)) {
         command(hwnd, id, &paths);
     }
@@ -732,8 +758,71 @@ fn command(hwnd: HWND, id: u32, paths: &[String]) {
             shell::copy_files(hwnd, paths);
         }
         ID_PROPERTIES => shell::properties(&paths[0]),
+        ID_RENAME => rename(&paths[0]),
+        ID_EXCLUDE => {
+            let text = format!("Take this folder, with everything in it, out of the index?\n\n{}\n\nTools > Options > \"Folders never to index\" brings it back.", paths[0]);
+            if message_box(hwnd, &text, MB_OKCANCEL | MB_ICONQUESTION) == IDOK {
+                with_app(|a| {
+                    a.settings.index.exclude.push(paths[0].clone());
+                    a.settings.save();
+                    a.engine.reconfigure(a.settings.index.clone());
+                });
+            }
+        }
+        ID_DISKS => {
+            let Some(pool) = pool_of(&paths[0]) else { return };
+            let (path, h) = (paths[0].clone(), hwnd as usize);
+            // Apart: a sleeping disk takes seconds to answer.
+            std::thread::spawn(move || {
+                let disks: Vec<String> = searchform::engine::disks_of(&pool, &path).into_iter().map(|(label, real)| format!("{label}\n    {real}")).collect();
+                let text = if disks.is_empty() { format!("{path}\nisn't on any of the pool's disks now.") } else { format!("{path}\nis on:\n\n{}", disks.join("\n\n")) };
+                let raw = Box::into_raw(Box::new(text));
+                // SAFETY: the window takes the box back; if it is gone, it is freed here.
+                if unsafe { PostMessageW(h as HWND, WM_TELL, 0, raw as isize) } == 0 {
+                    drop(unsafe { Box::from_raw(raw) });
+                }
+            });
+        }
         _ => {}
     }
+}
+
+/// The pool a path is in.
+fn pool_of(path: &str) -> Option<searchform::engine::Plan> {
+    let pools = with_app(|a| a.engine.status().pools)?;
+    pools.into_iter().find(|p| path.len() > p.path.len() && path[..p.path.len()].eq_ignore_ascii_case(&p.path))
+}
+
+/// Edits the name of the selected file in the list (the first selected one's, as in Explorer).
+fn rename(path: &str) {
+    let Some((list, row, root)) = with_app(|a| (a.list, list::selected_rows(a.list).first().copied(), a.kind_of(path).0)) else { return };
+    let Some(row) = row.filter(|_| !root) else { return };
+    with_app(|a| a.renaming = Some(path.to_string()));
+    // SAFETY: our list view; it asks LVN_BEGINLABELEDIT, which wants `renaming` set.
+    unsafe {
+        SetFocus(list);
+        if SendMessageW(list, LVM_EDITLABELW, row, 0) == 0 {
+            with_app(|a| a.renaming = None);
+        }
+    }
+}
+
+/// What was typed in the list's edit box for the file being renamed (null: Esc).
+fn renamed(hwnd: HWND, text: *const u16) {
+    let Some(from) = with_app(|a| a.renaming.take()).flatten() else { return };
+    if !text.is_null() {
+        // SAFETY: the list view gives a NUL-terminated name.
+        let name = unsafe { (0..).take_while(|&i| *text.add(i) != 0).map(|i| *text.add(i)).collect::<Vec<u16>>() };
+        let name = String::from_utf16_lossy(&name);
+        let name = name.trim();
+        let (folder, old) = from.rsplit_once('\\').unwrap_or(("", &from));
+        if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+            message_box(hwnd, "A name can't have any of these in it:  \\ / : * ? \" < > |", MB_OK | MB_ICONWARNING);
+        } else if !name.is_empty() && name != old {
+            shell::rename(hwnd, &from, &format!("{folder}\\{name}"));
+        }
+    }
+    with_app(|a| a.search()); // (it wasn't refreshed meanwhile)
 }
 
 /// Moves files to the Recycle Bin. Never a whole drive or an added folder: those are SearchForm's roots, not files
@@ -918,6 +1007,7 @@ fn run_menu(hwnd: HWND, id: u32) {
                 }
             });
         }
+        RENAME => command(hwnd, ID_RENAME, &selected()),
         DELETE => recycle(hwnd, &selected()),
         PROPERTIES => command(hwnd, ID_PROPERTIES, &selected()),
         i if (SORT..SORT + SORTS.len() as u32).contains(&i) => {
@@ -1232,7 +1322,10 @@ fn pre_translate(msg: &MSG) -> bool {
                 set_state(list, usize::MAX, LVIS_SELECTED, LVIS_SELECTED);
                 return true;
             }
-            VK_F2 => return true,
+            VK_F2 => {
+                command(hwnd, ID_RENAME, &paths());
+                return true;
+            }
             VK_ESCAPE => {
                 unsafe { SetFocus(edit) };
                 return true;
@@ -1477,6 +1570,12 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             }
             Some(0)
         }
+        WM_TELL => {
+            // SAFETY: posted with a boxed String handed over.
+            let text = unsafe { Box::from_raw(lparam as *mut String) };
+            message_box(hwnd, &text, MB_OK | MB_ICONINFORMATION);
+            Some(0)
+        }
         WM_COPYDATA => {
             // SAFETY: WM_COPYDATA's lparam is a COPYDATASTRUCT valid for this call.
             let cds = unsafe { &*(lparam as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT) };
@@ -1592,10 +1691,18 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
                     a.remember_window();
                     a.settings.save();
                 });
-                // Setup asks an app to close this way: then exit in full. When Windows shuts down there is no time to
-                // save the index; the next start reads what changed since from the drives' journals.
+                // Setup asks an app to close this way: then exit in full.
                 if lparam as u32 & ENDSESSION_CLOSEAPP != 0 {
                     quit(hwnd);
+                } else if let Some(engine) = with_app(|a| a.engine.clone()) {
+                    // Windows ends this process once this returns: the index is saved here (a second or two; if it
+                    // takes longer, Windows says what it is waiting for).
+                    let t = Instant::now();
+                    unsafe { ShutdownBlockReasonCreate(hwnd, w!("Saving the index of your files")) };
+                    priority::raise();
+                    engine.shutdown();
+                    win::log(&format!("Windows is shutting down (saved in {:.1?})", t.elapsed()));
+                    unsafe { ShutdownBlockReasonDestroy(hwnd) };
                 }
             }
             Some(0)
@@ -1682,6 +1789,24 @@ fn on_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
                     info.item.pszText = b.as_mut_ptr();
                 });
             }
+            Some(0)
+        }
+        // Only when asked for (F2): not on a second, slow click.
+        LVN_BEGINLABELEDITW => {
+            let Some(path) = with_app(|a| a.renaming.clone()).flatten() else { return Some(1) };
+            let name = path.rsplit('\\').next().unwrap_or(&path);
+            let dir = with_app(|a| a.kind_of(&path).1).unwrap_or(false);
+            let stem = if dir { name } else { name.rsplit_once('.').map_or(name, |(s, _)| if s.is_empty() { name } else { s }) };
+            // SAFETY: the edit box the list view just made; the name without its extension is selected.
+            unsafe {
+                let edit = SendMessageW((*(lparam as *const NMHDR)).hwndFrom, LVM_GETEDITCONTROL, 0, 0);
+                PostMessageW(edit as HWND, EM_SETSEL, 0, stem.encode_utf16().count() as isize);
+            }
+            Some(0)
+        }
+        LVN_ENDLABELEDITW => {
+            // SAFETY: NMLVDISPINFOW for this code.
+            renamed(hwnd, unsafe { &*(lparam as *const NMLVDISPINFOW) }.item.pszText);
             Some(0)
         }
         LVN_ODFINDITEMW => Some(-1),
@@ -1800,7 +1925,7 @@ pub fn run(start: Start) -> i32 {
             0,
             w!("SysListView32"),
             w!(""),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
             0,
             0,
             10,
@@ -1856,6 +1981,7 @@ pub fn run(start: Start) -> i32 {
         refresh_armed: false,
         clicked: None,
         pending: None,
+        renaming: None,
         edit_brush,
         update: None,
         menus,

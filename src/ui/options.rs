@@ -11,7 +11,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -38,6 +38,7 @@ enum Id {
     Background,
     Updates,
     Ipc,
+    Explorer,
     Removable,
     Drive(usize),
     Hotkey,
@@ -121,6 +122,31 @@ pub fn set_start_with_windows(on: bool) {
             RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(APPROVED_KEY).as_ptr(), name.as_ptr());
         } else {
             RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
+        }
+    }
+}
+
+/// Explorer's right-click menus "Search here with SearchForm" goes into: of folders, of the space in an open one, of
+/// drives. (The installer removes these keys with the app.)
+const MENU_KEYS: [&str; 3] = [r"Software\Classes\Directory\shell\SearchForm", r"Software\Classes\Directory\Background\shell\SearchForm", r"Software\Classes\Drive\shell\SearchForm"];
+
+fn in_explorer_menu() -> bool {
+    reg_string(&format!(r"{}\command", MENU_KEYS[0]), "").is_some()
+}
+
+fn set_in_explorer_menu(on: bool) {
+    let exe = win::exe_path().display().to_string();
+    for key in MENU_KEYS {
+        if !on {
+            // SAFETY: a NUL-terminated key of our own.
+            unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(key).as_ptr()) };
+            continue;
+        }
+        let command = format!("\"{exe}\" --in \"%V\"");
+        for (key, name, value) in [(key.to_string(), "", "Search here with SearchForm"), (key.to_string(), "Icon", &exe), (format!(r"{key}\command"), "", &command)] {
+            let (k, n, v) = (wide(&key), wide(name), wide(value));
+            // SAFETY: NUL-terminated names; a REG_SZ value with its byte length.
+            unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), REG_SZ, v.as_ptr().cast(), (v.len() * 2) as u32) };
         }
     }
 }
@@ -320,6 +346,7 @@ fn build(st: &mut State, s: &crate::config::Settings, drives: &[(String, String,
     push(&mut items, Some(Id::StartWithWindows), Kind::Check(starts_with_windows()), "Start SearchForm when I sign in to Windows".into(), row, &mut y);
     push(&mut items, Some(Id::Background), Kind::Check(s.run_in_background), "Keep running in the tray when the window is closed".into(), row, &mut y);
     push(&mut items, Some(Id::Updates), Kind::Check(s.check_updates), "Check for updates automatically".into(), row, &mut y);
+    push(&mut items, Some(Id::Explorer), Kind::Check(in_explorer_menu()), "\"Search here\" in Explorer's right-click menu of folders and drives".into(), row, &mut y);
     push(&mut items, Some(Id::Ipc), Kind::Check(s.everything_ipc), "Answer Everything's IPC (es.exe, launchers; after a restart)".into(), row, &mut y);
     push(&mut items, None, Kind::Note, "Hotkey that shows the window:".into(), row, &mut y);
     y -= row;
@@ -404,7 +431,7 @@ fn paint(st: &State, hdc: HDC) {
         SetTextColor(hdc, t.fore);
     }
     text(hdc, &st.folders_label, "Folders to index as well (one per line; network shares, other file systems):", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    text(hdc, &st.exclude_label, "Folders never to index (one per line):", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    text(hdc, &st.exclude_label, "Folders never to index (one per line; just a name, like node_modules, means all of that name):", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     for it in &st.items {
         let hot = it.id.is_some() && st.hot == it.id;
         let pressed = hot && st.pressed == it.id;
@@ -487,6 +514,9 @@ fn close(apply: bool) {
         // Only when changed: an entry disabled in Task Manager stays disabled.
         if checked(&st, Id::StartWithWindows) != starts_with_windows() {
             set_start_with_windows(checked(&st, Id::StartWithWindows));
+        }
+        if checked(&st, Id::Explorer) != in_explorer_menu() {
+            set_in_explorer_menu(checked(&st, Id::Explorer));
         }
         let (background, updates, ipc, hotkey) = (checked(&st, Id::Background), checked(&st, Id::Updates), checked(&st, Id::Ipc), st.hotkey);
         let mut taken = false;

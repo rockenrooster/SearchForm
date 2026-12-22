@@ -4,7 +4,8 @@
 //!   cargo run --release --example compare -- <folder> [--show] [--flags=N] ["search" ...]
 //!
 //! With `--show`, both results of each search are listed whole, to learn how Everything reads it. `--flags` switches the
-//! window's toggles on for all of them: 1 match case, 2 whole words, 4 path, 16 diacritics (added up).
+//! window's toggles on for all of them: 1 match case, 2 whole words, 4 path, 16 diacritics (added up). `--answers`
+//! only lists what SearchForm finds, without Everything: the same from two versions can be compared.
 //!
 //! The folder (its name must start with `cmp`) is emptied and filled first; it must be on a drive Everything indexes.
 //!
@@ -216,22 +217,37 @@ fn main() {
         let idx = eng.index.read().unwrap();
         Ok(r.ids.iter().map(|e| idx.path(e)).collect())
     };
+    let name = |p: &String| p[path.len()..].trim_start_matches('\\').to_string();
+    let query = |q: &str| format!("{path}\\ {}", q.replace("{folder}", &path).replace("{name}", path.rsplit('\\').next().unwrap()));
+    if args.iter().any(|a| a == "--answers") {
+        let (made, t) = (count(&folder), Instant::now());
+        while t.elapsed() < Duration::from_secs(60) && ours(&query("")).map_or(0, |s| s.len()) != made {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        eng.index.write().unwrap().compact(); // (a small index isn't by itself)
+        for q in &searches {
+            println!("{q:?}: {}", ours(&query(q)).map_or_else(|e| e, |s| s.iter().map(&name).collect::<Vec<_>>().join(" | ")));
+        }
+        eng.shutdown();
+        clear(&folder);
+        let _ = std::fs::remove_file(&db);
+        return;
+    }
     let client = everything::Client::new();
     let ev = everything::everything().expect("Everything must be running");
     let theirs = |text: &str| client.query(ev, text, flags, u32::MAX, everything::REQUEST_FULL_PATH, everything::SORT_NAME).map(|r| everything::full_paths(&r).into_iter().collect::<BTreeSet<_>>());
     // Everything in the folder, which both have to have first.
-    let all = format!("{path}\\ ");
+    let all = query("");
     let made = count(&folder);
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(60) && (theirs(&all).map_or(0, |s| s.len()) != made || ours(&all).map_or(0, |s| s.len()) != made) {
         std::thread::sleep(Duration::from_millis(200));
     }
     println!("{} files and folders, in both after {:.1?}: {}", ours(&all).map_or(0, |s| s.len()), t.elapsed(), ours(&all).ok() == theirs(&all));
-    let name = |p: &String| p[path.len()..].trim_start_matches('\\').to_string();
     let some = |s: Vec<&String>| format!("{}{}", s.iter().take(6).map(|p| format!("{:?}", name(p))).collect::<Vec<_>>().join(", "), if s.len() > 6 { format!(" and {} more", s.len() - 6) } else { String::new() });
     let mut different = 0;
     for q in &searches {
-        let text = format!("{all}{}", q.replace("{folder}", &path).replace("{name}", path.rsplit('\\').next().unwrap()));
+        let text = query(q);
         let (Some(e), s) = (theirs(&text), ours(&text)) else {
             println!("{q:?}: Everything didn't answer");
             continue;

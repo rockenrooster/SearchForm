@@ -152,5 +152,9 @@ begin
   begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#AppName}');
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', '{#AppName}');
+    // "Search here with SearchForm" in Explorer, if it was turned on in the options.
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Directory\shell\{#AppName}');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Directory\Background\shell\{#AppName}');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Drive\shell\{#AppName}');
   end;
 end;
