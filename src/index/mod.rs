@@ -95,6 +95,9 @@ pub struct Root {
     pub sources: Vec<Source>,
     /// A StableBit DrivePool pool (indexed through the pool, kept current through its member disks).
     pub pool: bool,
+    /// An NTFS volume without a change journal (a mounted image, mostly): it is read whole whenever it comes, so nothing
+    /// of it is kept while it is away.
+    pub transient: bool,
 }
 
 /// Which entries are in which folder.
@@ -567,6 +570,15 @@ impl Index {
         }
     }
 
+    /// How many live entries are below `e`.
+    pub fn count_below(&self, e: u32) -> usize {
+        let (mut top, mut below) = (Bits::new(self.len()), Bits::new(self.len()));
+        top.set(e as usize);
+        self.mark_below(&top, &mut below);
+        below.and(&self.alive);
+        below.count()
+    }
+
     /// The child of `parent` with this name: spelled the same if there is one (a case-sensitive folder can hold
     /// both `a` and `A`), else differing only in case, as Windows compares names.
     pub fn find_child(&self, parent: u32, name: &[u8]) -> Option<u32> {
@@ -670,7 +682,7 @@ impl Index {
     /// Adds a root entry (a volume `C:`, a pool `D:` or a folder `E:\Photos`).
     pub fn add_root(&mut self, path: &str, meta: Meta) -> u32 {
         let e = self.push_raw(NONE, path.as_bytes(), Meta { attr: meta.attr | ATTR_DIR, ..meta });
-        self.roots.push(Root { entry: e, path: path.to_string(), sources: Vec::new(), pool: false });
+        self.roots.push(Root { entry: e, path: path.to_string(), ..Default::default() });
         e
     }
 
@@ -944,6 +956,16 @@ pub(crate) mod tests {
         assert_eq!((x.size(d), x.size(c)), (total, total));
         x.kill_all(&gone); // again: nothing more happens
         assert_eq!((x.live, x.size(c)), (2 + left.len(), total));
+        // Counted, in a base and after it.
+        for _ in 0..2 {
+            for e in x.alive.iter().map(|e| e as u32) {
+                assert_eq!(x.count_below(e), x.below(e).len() - 1, "{}", x.path(e));
+            }
+            x.compact();
+            let d = x.lookup(r"C:\many").unwrap();
+            let sub = x.push(d, b"later", meta_dir());
+            x.push(sub, b"file", meta_file(1, 1));
+        }
     }
 
     #[test]

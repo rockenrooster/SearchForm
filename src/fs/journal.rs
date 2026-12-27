@@ -95,6 +95,13 @@ impl Journal {
         Ok(j)
     }
 
+    /// Has the volume been there since it was opened for the last read? (Once it goes, what is open on it stays dead,
+    /// also when it is back at once.)
+    pub fn there(&mut self) -> bool {
+        let id = self.id;
+        self.root != INVALID_HANDLE_VALUE && self.query().is_ok() && self.id == id
+    }
+
     /// Closes the volume until the next read: an open handle keeps Windows from ejecting a USB disk.
     pub fn release(&mut self) {
         if self.root != INVALID_HANDLE_VALUE {
@@ -346,6 +353,10 @@ mod tests {
         let (from, dirty, _) = seen(&mut j, from);
         assert!(dirty.iter().any(|p| p.ends_with("\\links")), "the link's folder is reported: {dirty:?}");
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(!j.there(), "closed: nothing says so");
+        assert!(j.read(j.id, from).is_ok() && j.there());
+        // The end of what was read is a place in the journal as Windows gives it: a start must not take it for lost.
+        assert!((j.first_usn..=j.next_usn).contains(&from), "{from} in {}..={}", j.first_usn, j.next_usn);
         assert!(matches!(j.read(j.id ^ 1, from), Err(JournalError::Lost)));
     }
 }

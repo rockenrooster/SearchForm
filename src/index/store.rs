@@ -94,7 +94,8 @@ fn write_header(w: &mut impl Write, idx: &Index, format: u32, names: u64) -> io:
     for r in &idx.roots {
         w.write_all(&r.entry.to_le_bytes())?;
         put_str(w, &r.path)?;
-        w.write_all(&[r.pool as u8])?;
+        // (0.1.0.4 takes either bit for a pool; it reads a drive without a journal whole at its start anyway.)
+        w.write_all(&[r.pool as u8 | (r.transient as u8) << 1])?;
         w.write_all(&(r.sources.len() as u32).to_le_bytes())?;
         for s in &r.sources {
             put_str(w, &s.volume)?;
@@ -296,8 +297,8 @@ fn read(r: &mut impl Read, size: u64) -> io::Result<Index> {
     for _ in 0..root_count.min(4096) {
         let entry = get_u32(r)?;
         let path = get_str(r)?;
-        let mut pool = [0u8];
-        r.read_exact(&mut pool)?;
+        let mut kind = [0u8];
+        r.read_exact(&mut kind)?;
         let sc = get_u32(r)?;
         let mut sources = Vec::new();
         for _ in 0..sc.min(256) {
@@ -314,7 +315,7 @@ fn read(r: &mut impl Read, size: u64) -> io::Result<Index> {
         if format < 4 {
             sources.clear(); // without its journals' positions a root is read again (`engine::start_plans`)
         }
-        roots.push(Root { entry, path, sources, pool: pool[0] != 0 });
+        roots.push(Root { entry, path, sources, pool: kind[0] & 1 != 0, transient: kind[0] & 2 != 0 });
     }
     let mut idx = Index { roots, changes: 1, epoch: 1, ..Default::default() };
     let mut tail = List::default();
@@ -450,6 +451,7 @@ pub(crate) mod tests {
     fn round_trip() {
         let mut x = sample();
         x.roots[0].sources.push(Source { volume: r"\\?\Volume{x}\".into(), prefix: String::new(), journal_id: 7, next_usn: 99 });
+        (x.roots[0].pool, x.roots[1].transient) = (true, true);
         let gone = x.lookup(r"C:\Windows\win.ini").unwrap();
         x.kill(gone);
         let music = x.lookup(r"D:\Music").unwrap();

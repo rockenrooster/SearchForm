@@ -242,6 +242,8 @@ pub struct Tree {
     pub listings: Vec<Listing>,
     pub entries: u64,
     pub failed: u64,
+    /// The start folder itself went away meanwhile (a drive, a network): this isn't all of it.
+    pub cut: bool,
 }
 
 impl Tree {
@@ -258,6 +260,7 @@ pub fn merge(trees: Vec<Tree>) -> Tree {
     let Some(mut out) = trees.next() else { return Tree::default() };
     for mut src in trees {
         out.failed += src.failed;
+        out.cut |= src.cut;
         // (destination listing, source listing) pairs still to join.
         let mut todo = vec![(0u32, 0u32)];
         while let Some((dl, sl)) = todo.pop() {
@@ -334,6 +337,7 @@ pub fn walk(root: &[u8], threads: usize, cancel: &AtomicBool, progress: &AtomicU
     let q = Queue { jobs: Mutex::new(vec![(0, root.to_vec())]), ready: Condvar::new(), pending: AtomicUsize::new(1) };
     let next_job = AtomicU32::new(1);
     let failed = AtomicU64::new(0);
+    let cut = AtomicBool::new(false);
     let threads = threads.max(1);
     let results: Vec<Vec<(u32, Listing)>> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..threads)
@@ -357,11 +361,16 @@ pub fn walk(root: &[u8], threads: usize, cancel: &AtomicBool, progress: &AtomicU
                             }
                         };
                         let Some((id, path)) = job else { break };
-                        let mut listing = if cancel.load(Ordering::Relaxed) {
+                        let mut listing = if cancel.load(Ordering::Relaxed) || cut.load(Ordering::Relaxed) {
                             Listing::default()
                         } else {
-                            list_dir(&path, &mut buf).unwrap_or_else(|_| {
+                            list_dir(&path, &mut buf).unwrap_or_else(|e| {
                                 failed.fetch_add(1, Ordering::Relaxed);
+                                // This one folder, or all of it? (Then the rest needn't be tried: a network that is
+                                // gone can take a minute to say so each time.)
+                                if e.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) && stat(root).is_none() {
+                                    cut.store(true, Ordering::Relaxed);
+                                }
                                 Listing::default()
                             })
                         };
@@ -417,7 +426,7 @@ pub fn walk(root: &[u8], threads: usize, cancel: &AtomicBool, progress: &AtomicU
             listings[id as usize] = l;
         }
     }
-    Tree { listings, entries, failed: failed.load(Ordering::Relaxed) }
+    Tree { listings, entries, failed: failed.into_inner(), cut: cut.into_inner() }
 }
 
 /// Adds a walked tree below `parent` (in path order, each folder's entries by name) and returns how many

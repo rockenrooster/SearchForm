@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::fs::journal::{Journal, JournalError};
 use crate::fs::scan::{self, Tree};
-use crate::fs::volumes::{self, DRIVE_FIXED, DRIVE_REMOVABLE, Member};
+use crate::fs::volumes::{self, DRIVE_FIXED, DRIVE_REMOVABLE, Member, Mounts};
 use crate::fs::{mft, watch};
 use crate::index::{ATTR_DIR, Index, Meta, NONE, Root, Source, eq_fold, secs, sort, store, wtf8_lossy};
 use crate::search::{Mods, Text, eval, parse};
@@ -39,7 +39,7 @@ pub struct Plan {
     /// `C:`, `D:`, `\\server\share`, `E:\Photos`
     pub path: String,
     pub label: String,
-    /// `\\?\Volume{guid}\` of a volume root.
+    /// `\\?\Volume{guid}\` of the drive at that letter; None for a folder added on its own.
     pub volume: Option<String>,
     /// A DrivePool pool's member folders.
     pub members: Vec<Member>,
@@ -50,6 +50,16 @@ pub struct Plan {
 impl Plan {
     pub fn pool(&self) -> bool {
         !self.members.is_empty()
+    }
+
+    /// The journals to follow, or one without a name: the root's folder tree is watched instead.
+    fn followed(&self) -> Vec<(String, String)> {
+        if self.sources.is_empty() { vec![Default::default()] } else { self.sources.clone() }
+    }
+
+    /// Does this read the same disks (whatever they are called now)?
+    fn same_drive(&self, other: &Plan) -> bool {
+        self.volume == other.volume && self.sources == other.sources
     }
 }
 
@@ -70,7 +80,7 @@ pub fn plan(opts: &Options) -> Vec<Plan> {
             out.push(Plan {
                 path: letter,
                 label: v.label.clone(),
-                volume: None,
+                volume: Some(v.guid.clone()),
                 members: p.members.clone(),
                 sources: p.members.iter().map(|m| (m.volume.clone(), format!("\\{}", m.part))).collect(),
             });
@@ -139,6 +149,9 @@ pub struct Status {
     pub unread: Vec<String>,
     /// The DrivePool pools that are indexed.
     pub pools: Vec<Plan>,
+    /// Drives that are in the index but not there now, with how many files and folders it has of each
+    /// ([`Engine::forget`] takes them out).
+    pub away: Vec<(String, u64)>,
 }
 
 /// On which of its pool's disks a file or folder really is: the disk's label and the path there. (This asks the disks:
@@ -149,13 +162,33 @@ pub fn disks_of(pool: &Plan, path: &str) -> Vec<(String, String)> {
     there.filter(|(_, p)| scan::stat(p.as_bytes()).is_some()).collect()
 }
 
+/// A stretch of a volume's change journal. What changed in it is in the folders reported with it.
+#[derive(Clone, Debug, PartialEq)]
+struct Span {
+    volume: String,
+    journal: u64,
+    from: i64,
+    to: i64,
+}
+
+impl Span {
+    /// Once those folders have been looked at, the index is current up to the end of this stretch, unless something
+    /// before it is missing: then its position stays, and the next start reads the journal from there again.
+    fn advance(&self, s: &mut Source) {
+        if s.volume == self.volume && s.journal_id == self.journal && self.from <= s.next_usn {
+            s.next_usn = s.next_usn.max(self.to);
+        }
+    }
+}
+
 enum Job {
-    /// Under `root`: folders to list again, folders renamed into their names, and how far one of its journals has been
-    /// read (volume, USN).
-    Dirty { root: String, folders: Vec<String>, fresh: Vec<String>, position: Option<(String, i64)> },
+    /// Under `root`: folders to list again, folders renamed into their names, and the stretch of one of its journals
+    /// that this is all of.
+    Dirty { root: String, folders: Vec<String>, fresh: Vec<String>, read: Option<Span> },
     /// A root read whole; `partial`: it, or a pool's disk, couldn't be.
     Indexed { plan: Plan, tree: Tree, sources: Vec<Source>, method: Method, partial: bool },
     Rescan(String),
+    Forget(Vec<String>),
     Reconfigure(Options),
     Save,
     Quit,
@@ -178,18 +211,7 @@ impl Engine {
     /// Starts the engine: loads `db`, then indexes and watches what `opts` asks for. `notify` is called (from
     /// any thread) whenever the index or the status changes.
     pub fn start(opts: Options, db: PathBuf, notify: Box<dyn Fn() + Send + Sync>) -> Arc<Engine> {
-        let (tx, rx) = channel();
-        let eng = Arc::new(Engine {
-            index: RwLock::new(Index::new()),
-            used: Mutex::new(HashMap::new()),
-            status: Mutex::new(Status::default()),
-            progress: Mutex::new(HashMap::new()),
-            jobs: Mutex::new(tx),
-            notify,
-            stop: AtomicBool::new(false),
-            db,
-            updater: Mutex::new(None),
-        });
+        let (eng, rx) = Engine::new(db, notify);
         let e2 = eng.clone();
         let h = std::thread::Builder::new()
             .name("updater".into())
@@ -202,6 +224,23 @@ impl Engine {
             .expect("updater thread");
         *eng.updater.lock().unwrap() = Some(h);
         eng
+    }
+
+    /// One without its updater, and what is sent to that.
+    fn new(db: PathBuf, notify: Box<dyn Fn() + Send + Sync>) -> (Arc<Engine>, Receiver<Job>) {
+        let (tx, rx) = channel();
+        let eng = Arc::new(Engine {
+            index: RwLock::new(Index::new()),
+            used: Mutex::new(HashMap::new()),
+            status: Mutex::new(Status::default()),
+            progress: Mutex::new(HashMap::new()),
+            jobs: Mutex::new(tx),
+            notify,
+            stop: AtomicBool::new(false),
+            db,
+            updater: Mutex::new(None),
+        });
+        (eng, rx)
     }
 
     fn send(&self, job: Job) {
@@ -232,6 +271,12 @@ impl Engine {
     /// Indexes this root again from scratch.
     pub fn rescan(&self, root: &str) {
         self.send(Job::Rescan(root.to_string()));
+    }
+
+    /// Takes drives that aren't there now (see [`Status::away`]) out of the index, for good. One that is there after all
+    /// stays.
+    pub fn forget(&self, roots: &[String]) {
+        self.send(Job::Forget(roots.to_vec()));
     }
 
     pub fn save_soon(&self) {
@@ -305,6 +350,11 @@ fn excluded_entries<'a>(idx: &Index, exclude: impl Iterator<Item = &'a String>) 
     out
 }
 
+/// `E:`, not a folder added on its own.
+fn is_letter(root: &str) -> bool {
+    root.len() == 2 && root.ends_with(':')
+}
+
 /// Is `path` the folder `root` or something in it (without case)?
 fn is_under(path: &[u8], root: &[u8]) -> bool {
     path.len() >= root.len() && path[..root.len()].eq_ignore_ascii_case(root) && (path.len() == root.len() || path[root.len()] == b'\\')
@@ -352,6 +402,59 @@ fn read_volume(volume: &str, part: Option<&str>, walk_path: &str, exclude: &[Str
     (t, Method::Folders)
 }
 
+/// Can the drive or folder of a root be read now, and is it still this volume?
+fn there(root: &str, volume: Option<&str>) -> bool {
+    scan::stat(format!("{root}\\").as_bytes()).is_some() && volume.is_none_or(|v| volumes::volume_at(root).as_deref() == Some(v))
+}
+
+/// What a volume says about its change journal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Now {
+    /// Its number, and which changes it still has.
+    Active { id: u64, first: i64, next: i64 },
+    /// It has none.
+    Off,
+    /// It can't be asked now (busy, locked).
+    Unknown,
+}
+
+fn journal_now(volume: &str) -> Now {
+    match Journal::open(volume) {
+        Ok(j) => Now::Active { id: j.id, first: j.first_usn, next: j.next_usn },
+        Err(JournalError::NotActive) => Now::Off,
+        Err(_) => Now::Unknown,
+    }
+}
+
+/// Can a journal no longer say what happened since the index stopped reading it? It was made anew, or has moved past that
+/// point (or back behind it: a drive restored from an image), or it is gone.
+fn lost(s: &Source, now: Now) -> bool {
+    match now {
+        Now::Active { id, first, next } => id != s.journal_id || !(first..=next).contains(&s.next_usn),
+        Now::Off => true,
+        Now::Unknown => false, // (its watcher finds out)
+    }
+}
+
+/// Can the index go on with the copy it has of a root (`saved`), or does the root have to be read? `came`: it wasn't
+/// there a moment ago (this is the first look since the start, it was away, or another drive was at its letter).
+fn up_to_date(saved: Option<&Root>, p: &Plan, came: bool, journal: impl Fn(&str) -> Now) -> bool {
+    let Some(r) = saved else { return false };
+    let same = |s: &Source, (volume, prefix): &(String, String)| s.volume == *volume && s.prefix == *prefix;
+    // The copy is of another drive, or of a pool with a disk that isn't in it any more.
+    if r.sources.iter().any(|s| !p.sources.iter().any(|x| same(s, x))) {
+        return false;
+    }
+    let unread: Vec<&(String, String)> = p.sources.iter().filter(|x| !r.sources.iter().any(|s| same(s, x))).collect();
+    if p.sources.is_empty() || !unread.is_empty() {
+        // Without a journal, what changed while nobody watched left no trace: read whenever it comes. With one that the
+        // copy knows nothing of (a new disk in a pool), read now.
+        return !came && !unread.iter().any(|(v, _)| matches!(journal(v), Now::Active { .. }));
+    }
+    // Seen here, a pool is read once; its watchers would each ask for it.
+    !came || !r.sources.iter().any(|s| lost(s, journal(&s.volume)))
+}
+
 /// Where a root's journals are now.
 fn journal_positions(plan: &Plan) -> Vec<Source> {
     let position = |(vol, prefix): &(String, String)| {
@@ -394,7 +497,7 @@ fn index_root(eng: Arc<Engine>, plan: Plan, exclude: Vec<String>, from: Option<V
             handles.into_iter().map(|h| h.join().unwrap_or_else(|_| unread())).collect()
         });
         let method = if parts.iter().all(|p| p.1 == Method::Mft) { Method::Mft } else { Method::Folders };
-        let partial = parts.iter().any(|p| p.0.unread());
+        let partial = parts.iter().any(|p| p.0.unread() || p.0.cut);
         (scan::merge(parts.into_iter().map(|p| p.0).collect()), method, partial)
     } else {
         let (tree, method) = if let Some(vol) = &plan.volume {
@@ -403,7 +506,8 @@ fn index_root(eng: Arc<Engine>, plan: Plan, exclude: Vec<String>, from: Option<V
             let skip = |p: &[u8]| is_excluded(&exclude, p);
             (scan::walk(plan.path.as_bytes(), 4, &eng.stop, &progress, &skip), Method::Folders)
         };
-        let partial = tree.unread();
+        // (Gone, or another drive at its letter: what was read isn't all of this one, or not of this one.)
+        let partial = tree.unread() || tree.cut || !there(&plan.path, plan.volume.as_deref());
         (tree, method, partial)
     };
     win::log(&format!(
@@ -419,10 +523,13 @@ fn index_root(eng: Arc<Engine>, plan: Plan, exclude: Vec<String>, from: Option<V
     }
 }
 
-/// Follows one journal from `start` (else from its end) and reports what changed under `root`.
-fn watch_journal(eng: Arc<Engine>, root: String, volume: String, prefix: String, start: Option<(u64, i64)>) {
+/// Follows one journal from `start` (else from its end) and reports what changed under `root`, until `ended`. `missed`:
+/// changes were, so the root has to be read again. That is asked for once the journal is followed from a known place:
+/// what happened between the two would be in neither.
+fn watch_journal(eng: Arc<Engine>, root: String, (volume, prefix): (String, String), start: Option<(u64, i64)>, missed: bool, ended: Arc<AtomicBool>) {
     win::background_thread();
-    let mut start = start;
+    let over = || eng.stop.load(Ordering::Relaxed) || ended.load(Ordering::Relaxed);
+    let (mut start, mut missed) = (start, missed);
     // A folder's path on the volume as a path under the root, if it shows there: for a pool what is in its part on
     // this disk, for a drive everything but the pool parts on it (the pool has those).
     let under = |p: &str| {
@@ -433,31 +540,32 @@ fn watch_journal(eng: Arc<Engine>, root: String, volume: String, prefix: String,
         };
         shows.then(|| format!("{root}{}", String::from_utf8_lossy(&p.as_bytes()[prefix.len()..])))
     };
-    while !eng.stop.load(Ordering::Relaxed) {
+    while !over() {
         let mut j = match Journal::open(&volume) {
             Ok(j) => j,
             Err(JournalError::NotActive) => {
-                win::log(&format!("{root}: no change journal on {volume}; watching the folder tree instead"));
-                watch_tree(eng, root);
-                return;
+                win::log(&format!("{root} no change journal on {volume}; watching the folder tree instead"));
+                return watch_tree(eng, root, ended, missed || start.is_some());
             }
             Err(e) => {
-                win::log(&format!("{root}: can't open the journal of {volume}: {e:?}"));
-                sleep_unless_stopped(&eng, Duration::from_secs(30));
+                win::log(&format!("{root} can't open the journal of {volume}: {e:?}"));
+                missed |= start.is_none(); // (nothing says what happened until it can be opened)
+                sleep_unless(&over, Duration::from_secs(30));
                 continue;
             }
         };
         let (id, mut usn) = match start.take() {
-            Some((id, usn)) if id == j.id && usn >= j.first_usn => (id, usn),
-            Some(_) => {
-                // The journal was recreated or has moved past where the index stopped: read everything again.
-                eng.send(Job::Rescan(root.clone()));
+            Some((id, usn)) if id == j.id && (j.first_usn..=j.next_usn).contains(&usn) => (id, usn),
+            s => {
+                missed |= s.is_some();
                 (j.id, j.next_usn)
             }
-            None => (j.id, j.next_usn),
         };
+        if std::mem::take(&mut missed) {
+            eng.send(Job::Rescan(root.clone()));
+        }
         loop {
-            if eng.stop.load(Ordering::Relaxed) {
+            if over() {
                 return;
             }
             match j.read(id, usn) {
@@ -465,23 +573,30 @@ fn watch_journal(eng: Arc<Engine>, root: String, volume: String, prefix: String,
                     if b.next_usn == usn {
                         // Not kept open between looks: an open handle keeps Windows from ejecting a USB disk.
                         j.release();
-                        sleep_unless_stopped(&eng, Duration::from_millis(250));
+                        sleep_unless(&over, Duration::from_millis(250));
                         continue;
                     }
                     let mut paths = |ids: &[u64]| ids.iter().filter_map(|&f| j.folder_path(f)).filter_map(|p| under(&p)).collect::<Vec<_>>();
                     let (folders, fresh) = (paths(&b.dirty_folders), paths(&b.fresh));
+                    if !j.there() {
+                        // The drive went away meanwhile: folders that weren't found needn't be gone.
+                        start = Some((id, usn));
+                        sleep_unless(&over, Duration::from_secs(5));
+                        break;
+                    }
+                    let read = Span { volume: volume.clone(), journal: id, from: usn, to: b.next_usn };
                     usn = b.next_usn;
-                    eng.send(Job::Dirty { root: root.clone(), folders, fresh, position: Some((volume.clone(), usn)) });
+                    eng.send(Job::Dirty { root: root.clone(), folders, fresh, read: Some(read) });
                 }
                 Err(JournalError::Lost) => {
-                    eng.send(Job::Rescan(root.clone()));
+                    missed = true;
                     break; // reopen and start from the journal's current end
                 }
                 Err(e) => {
                     // A drive that went away: when it is back, its journal goes on from here.
-                    win::log(&format!("{root}: journal read failed: {e:?}"));
+                    win::log(&format!("{root} journal read failed: {e:?}"));
                     start = Some((id, usn));
-                    sleep_unless_stopped(&eng, Duration::from_secs(5));
+                    sleep_unless(&over, Duration::from_secs(5));
                     break;
                 }
             }
@@ -489,30 +604,32 @@ fn watch_journal(eng: Arc<Engine>, root: String, volume: String, prefix: String,
     }
 }
 
-fn watch_tree(eng: Arc<Engine>, root: String) {
+/// Watches a root's folder tree, until `ended`. `gap`: something was missed before.
+fn watch_tree(eng: Arc<Engine>, root: String, ended: Arc<AtomicBool>, gap: bool) {
     win::background_thread();
+    let over = || eng.stop.load(Ordering::Relaxed) || ended.load(Ordering::Relaxed);
     // Watching stopped for a while (an offline share, no access): what changed meanwhile isn't known.
-    let gap = std::cell::Cell::new(false);
-    while !eng.stop.load(Ordering::Relaxed) {
-        let ok = watch::watch(&root, &eng.stop, &|c| match c {
+    let gap = std::cell::Cell::new(gap);
+    while !over() {
+        let ok = watch::watch(&root, &over, &|c| match c {
             watch::Change::Started => {
                 if gap.take() {
                     eng.send(Job::Rescan(root.clone()));
                 }
             }
-            watch::Change::Folders(folders, fresh) => eng.send(Job::Dirty { root: root.clone(), folders, fresh, position: None }),
+            watch::Change::Folders(folders, fresh) => eng.send(Job::Dirty { root: root.clone(), folders, fresh, read: None }),
             watch::Change::Overflow => eng.send(Job::Rescan(root.clone())),
         });
         if !ok {
             gap.set(true);
-            sleep_unless_stopped(&eng, Duration::from_secs(30));
+            sleep_unless(&over, Duration::from_secs(30));
         }
     }
 }
 
-fn sleep_unless_stopped(eng: &Engine, d: Duration) {
+fn sleep_unless(over: &dyn Fn() -> bool, d: Duration) {
     let until = Instant::now() + d;
-    while Instant::now() < until && !eng.stop.load(Ordering::Relaxed) {
+    while Instant::now() < until && !over() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -532,10 +649,19 @@ fn covered(path: &str, folders: &HashSet<String>) -> bool {
     !folders.is_empty() && (folders.contains(&p) || p.match_indices('\\').any(|(i, _)| folders.contains(&p[..i])))
 }
 
+/// How looking at a changed folder again went.
+enum Looked {
+    Done,
+    /// SearchForm is closing.
+    Stopped,
+    /// The drive of this root isn't there: what is in the folder isn't known, and the index stays as it is.
+    Away(String),
+}
+
 /// Lists one folder again and brings the index in line with it. New subfolders are read whole, and so is one that took
 /// the name of another (`fresh`: lowercase paths of folders renamed into their name since); those are added to
-/// `walked`. False if stopped first.
-fn rescan_folder(eng: &Engine, path: &str, exclude: &[String], fresh: &HashSet<String>, walked: &mut HashSet<String>) -> bool {
+/// `walked`.
+fn rescan_folder(eng: &Engine, path: &str, exclude: &[String], fresh: &HashSet<String>, walked: &mut HashSet<String>) -> Looked {
     // The nearest folder the index has, at or above `path`, and its root.
     let found = {
         let idx = eng.read();
@@ -550,18 +676,20 @@ fn rescan_folder(eng: &Engine, path: &str, exclude: &[String], fresh: &HashSet<S
             }
         }
     };
-    let Some((folder, fpath, root)) = found else { return true };
+    let Some((folder, fpath, root)) = found else { return Looked::Done };
+    let there = || there(&root.path, root.sources.first().filter(|_| !root.pool).map(|s| s.volume.as_str()));
     let mut buf = Vec::new();
     let listing = match scan::list_dir(fpath.as_bytes(), &mut buf) {
         Ok(l) => l,
         Err(e) => {
-            // Gone (its parent's change will also arrive), unless the whole drive is: then the files stay. Anything
-            // else (access) leaves the index alone.
-            let drive_there = || scan::stat(format!("{}\\", root.path).as_bytes()).is_some();
-            if matches!(e.raw_os_error(), Some(2 | 3)) && folder != root.entry && drive_there() {
+            if !there() {
+                return Looked::Away(root.path);
+            }
+            // Gone (its parent's change will also arrive). Anything else (access) leaves the index alone.
+            if matches!(e.raw_os_error(), Some(2 | 3)) && folder != root.entry {
                 eng.write().kill(folder);
             }
-            return true;
+            return Looked::Done;
         }
     };
     let existing: Vec<(Vec<u8>, u32, Meta)> = {
@@ -612,11 +740,15 @@ fn rescan_folder(eng: &Engine, path: &str, exclude: &[String], fresh: &HashSet<S
     }
     kills.extend(by_name.values().map(|(id, _)| *id));
     let own = scan::stat(fpath.as_bytes());
+    // A tree read in part must not go in as a whole one.
     if eng.stop.load(Ordering::Relaxed) {
-        return false; // a tree read in part must not go in as a whole one
+        return Looked::Stopped;
+    }
+    if adds.iter().any(|a| a.2.as_ref().is_some_and(|t| t.cut)) && !there() {
+        return Looked::Away(root.path);
     }
     if kills.is_empty() && updates.is_empty() && adds.is_empty() && own.is_none() {
-        return true;
+        return Looked::Done;
     }
     // Big new trees are built apart, so that searches wait for one copy of each, not for every entry.
     let adds: Vec<Added> = adds
@@ -634,7 +766,7 @@ fn rescan_folder(eng: &Engine, path: &str, exclude: &[String], fresh: &HashSet<S
         .collect();
     let mut idx = eng.write();
     if !idx.is_alive(folder) {
-        return true;
+        return Looked::Done;
     }
     idx.kill_all(&kills);
     for (id, m) in updates {
@@ -655,7 +787,7 @@ fn rescan_folder(eng: &Engine, path: &str, exclude: &[String], fresh: &HashSet<S
             idx.set_meta(folder, m);
         }
     }
-    true
+    Looked::Done
 }
 
 /// The orders that are saved, and carried over by a compaction, if they are current. (The other two come with the
@@ -741,21 +873,28 @@ const LOOK: Duration = Duration::from_secs(2 * 3600);
 const DAY: Duration = Duration::from_secs(24 * 3600);
 
 /// Changes waiting to be looked at: folders to list again, folders that took their name from another (lowercase), and
-/// how far each journal (root, volume) has been read once those have been.
+/// the stretches of journals (each with its root) that have been read once those have been.
 #[derive(Default)]
 struct Waiting {
     folders: BTreeSet<String>,
     fresh: HashSet<String>,
-    positions: HashMap<(String, String), i64>,
+    read: Vec<(String, Span)>,
 }
 
 impl Waiting {
-    fn add(&mut self, other: Waiting) {
-        self.folders.extend(other.folders);
-        self.fresh.extend(other.fresh);
-        for (k, usn) in other.positions {
-            let p = self.positions.entry(k).or_insert(usn);
-            *p = (*p).max(usn);
+    /// Adds what came later.
+    fn add(&mut self, later: Waiting) {
+        self.folders.extend(later.folders);
+        self.fresh.extend(later.fresh);
+        later.read.into_iter().for_each(|(root, s)| self.add_read(root, s));
+    }
+
+    fn add_read(&mut self, root: String, s: Span) {
+        // One that goes on where the last one of its journal ended makes that one longer.
+        let last = self.read.iter_mut().rev().find(|(r, l)| *r == root && l.volume == s.volume);
+        match last.filter(|(_, l)| l.journal == s.journal && l.to == s.from) {
+            Some((_, l)) => l.to = s.to,
+            None => self.read.push((root, s)),
         }
     }
 }
@@ -765,11 +904,13 @@ struct Updater {
     eng: Arc<Engine>,
     opts: Options,
     plans: Vec<Plan>,
-    /// Roots planned since the start (one without a journal is read at every start).
-    seen: BTreeSet<String>,
-    /// Journals followed (root, volume); an empty volume: the root's folder tree is watched.
-    watching: HashSet<(String, String)>,
-    /// Roots being read. What changes under them waits in `held`: their old copy, or none, is about to go.
+    /// The volume at each root planned since the start (None: a folder added on its own), as long as it is there: a drive
+    /// without a journal is read whenever it comes.
+    seen: HashMap<String, Option<String>>,
+    /// What is watched: root, and journal and folder on its volume (see [`Plan::followed`]). Each ends once this is set.
+    watching: HashMap<(String, (String, String)), Arc<AtomicBool>>,
+    /// Roots being read. What changes under them waits in `held`: their old copy, or none, is about to go. So does what
+    /// couldn't be looked at because the drive wasn't there, until it is again.
     running: BTreeSet<String>,
     held: HashMap<String, Waiting>,
     /// Roots to read once more when the read under way is in (some of their changes weren't seen meanwhile).
@@ -779,58 +920,106 @@ struct Updater {
     first_waiting: Option<Instant>,
     last_event: Instant,
     /// The volumes at the last look, and when to plan again after they changed.
-    mounted: Vec<(String, Vec<String>)>,
+    mounted: Mounts,
     replan: Vec<Instant>,
 }
 
 impl Updater {
+    fn new(eng: Arc<Engine>, opts: Options) -> Updater {
+        Updater {
+            // (Before the plans: what comes in between is a change at the next look.)
+            mounted: volumes::mounted().unwrap_or_default(),
+            plans: plan(&opts),
+            opts,
+            eng,
+            seen: HashMap::new(),
+            watching: HashMap::new(),
+            running: BTreeSet::new(),
+            held: HashMap::new(),
+            again: BTreeSet::new(),
+            retry: HashMap::new(),
+            waiting: Waiting::default(),
+            first_waiting: None,
+            last_event: Instant::now(),
+            replan: Vec::new(),
+        }
+    }
+
+    fn planned(&self, root: &str) -> bool {
+        self.plans.iter().any(|p| p.path.eq_ignore_ascii_case(root))
+    }
+
     /// Reads roots the index doesn't have (or has from a journal that can't bring it up to date) and watches each.
     fn start_plans(&mut self) {
         let pools = self.plans.iter().filter(|p| p.pool()).cloned().collect();
         self.eng.set_status(|s| s.pools = pools);
         for p in self.plans.clone() {
-            let first = self.seen.insert(p.path.clone());
+            let came = self.meet(&p);
             let saved = self.eng.read().roots.iter().find(|r| r.path.eq_ignore_ascii_case(&p.path)).cloned();
-            let current = saved.as_ref().is_some_and(|r| {
-                let missing: Vec<&(String, String)> =
-                    p.sources.iter().filter(|(v, px)| !r.sources.iter().any(|s| s.volume == *v && s.prefix == *px)).collect();
-                // A journal that isn't there any more: another drive at this letter, a disk taken out of a pool.
-                let other = r.sources.len() + missing.len() != p.sources.len();
-                // Without a journal, what changed while SearchForm was closed left no trace: read once per start.
-                let untraced = p.sources.is_empty() || (!missing.is_empty() && missing.iter().all(|(v, _)| Journal::open(v).is_err()));
-                // A journal that was made anew or no longer reaches back to where the index stopped. Seen here, a pool
-                // is read once; its watchers would each ask for it.
-                let lost = |s: &Source| Journal::open(&s.volume).is_ok_and(|j| j.id != s.journal_id || j.first_usn > s.next_usn);
-                !other && if untraced { !first } else { missing.is_empty() && !(first && r.sources.iter().any(lost)) }
-            });
-            if current {
+            if up_to_date(saved.as_ref(), &p, came, journal_now) {
                 self.watch_root(&p, &saved.unwrap_or_default().sources);
-            } else {
-                // Watched from before it is read, so nothing that happens meanwhile goes unseen.
-                let from = journal_positions(&p);
-                self.watch_root(&p, &from);
-                self.read_root(&p, Some(from));
+                continue;
+            }
+            if self.running.contains(&p.path) && !came {
+                continue; // its read is under way
+            }
+            if let Some(r) = saved.filter(|r| !r.sources.is_empty()) {
+                if !r.pool && !p.pool() && !p.sources.iter().any(|(v, _)| r.sources.iter().any(|s| s.volume == *v)) {
+                    // Another drive's files aren't at this letter any more.
+                    self.take_out(|x| x.path == r.path);
+                }
+                // Whatever is saved before this one is read must not pass for current.
+                self.eng.write().roots.iter_mut().filter(|x| x.path == r.path).for_each(|x| x.sources.clear());
+            }
+            // Watched from before it is read, so nothing that happens meanwhile goes unseen.
+            let from = journal_positions(&p);
+            self.watch_root(&p, &from);
+            if !self.read_root(&p, Some(from)) {
+                self.again.insert(p.path); // (begun before it was away: it may have ended there)
             }
         }
+        self.note_away();
+    }
+
+    /// Notes what is at a root's path now; true if that wasn't there before. What is no longer followed under it isn't
+    /// watched any more.
+    fn meet(&mut self, p: &Plan) -> bool {
+        let came = self.seen.insert(p.path.clone(), p.volume.clone()) != Some(p.volume.clone());
+        let followed = p.followed();
+        self.end_watching(|root, source| root == p.path && (came || !followed.contains(source)));
+        came
+    }
+
+    fn end_watching(&mut self, which: impl Fn(&str, &(String, String)) -> bool) {
+        self.watching.retain(|(root, source), ended| {
+            let end = which(root, source);
+            ended.fetch_or(end, Ordering::Relaxed);
+            !end
+        });
     }
 
     /// Follows the journals of a root that aren't yet, from `from` (or from now).
     fn watch_root(&mut self, p: &Plan, from: &[Source]) {
-        if p.sources.is_empty() && self.watching.insert((p.path.clone(), String::new())) {
-            let (eng, root) = (self.eng.clone(), p.path.clone());
-            std::thread::spawn(move || watch_tree(eng, root));
-        }
-        for (vol, prefix) in &p.sources {
-            if !self.watching.insert((p.path.clone(), vol.clone())) {
+        for source in p.followed() {
+            let key = (p.path.clone(), source.clone());
+            if self.watching.contains_key(&key) {
                 continue;
             }
-            let saved = from.iter().find(|s| s.volume == *vol && s.prefix == *prefix).map(|s| (s.journal_id, s.next_usn));
-            let start = saved.or_else(|| Journal::open(vol).ok().map(|j| (j.id, j.next_usn)));
-            let (eng, root, vol, prefix) = (self.eng.clone(), p.path.clone(), vol.clone(), prefix.clone());
-            std::thread::Builder::new()
-                .name(format!("journal {}", p.path))
-                .spawn(move || watch_journal(eng, root, vol, prefix, start))
-                .ok();
+            let ended = Arc::new(AtomicBool::new(false));
+            let (eng, root, e2) = (self.eng.clone(), p.path.clone(), ended.clone());
+            let thread = std::thread::Builder::new().name(format!("watch {root}"));
+            let started = if source.0.is_empty() {
+                thread.spawn(move || watch_tree(eng, root, e2, false))
+            } else {
+                let saved = from.iter().find(|s| s.volume == source.0 && s.prefix == source.1).map(|s| (s.journal_id, s.next_usn));
+                let now = if saved.is_some() { Now::Off } else { journal_now(&source.0) };
+                let start = if let Now::Active { id, next, .. } = now { Some((id, next)) } else { saved };
+                thread.spawn(move || watch_journal(eng, root, source, start, now == Now::Unknown, e2))
+            };
+            // (Not watched if that failed: the next look at the drives tries again.)
+            if started.is_ok() {
+                self.watching.insert(key, ended);
+            }
         }
     }
 
@@ -845,12 +1034,13 @@ impl Updater {
         true
     }
 
-    fn on_dirty(&mut self, root: String, folders: Vec<String>, fresh: Vec<String>, position: Option<(String, i64)>) {
-        let to = if self.running.contains(&root) { self.held.entry(root.clone()).or_default() } else { &mut self.waiting };
+    fn on_dirty(&mut self, root: String, folders: Vec<String>, fresh: Vec<String>, read: Option<Span>) {
+        let hold = self.running.contains(&root) || self.held.contains_key(&root);
+        let to = if hold { self.held.entry(root.clone()).or_default() } else { &mut self.waiting };
         to.folders.extend(folders);
         to.fresh.extend(fresh.iter().map(|f| f.to_lowercase()));
-        if let Some((vol, usn)) = position {
-            to.positions.insert((root, vol), usn);
+        if let Some(s) = read {
+            to.add_read(root, s);
         }
         self.first_waiting.get_or_insert_with(Instant::now);
         self.last_event = Instant::now();
@@ -859,19 +1049,24 @@ impl Updater {
     fn on_indexed(&mut self, plan: Plan, tree: Tree, sources: Vec<Source>, method: Method, partial: bool) {
         let path = plan.path.clone();
         self.running.remove(&path);
-        let held = self.held.remove(&path).unwrap_or_default();
         self.eng.progress.lock().unwrap_or_else(|p| p.into_inner()).remove(&path);
-        if !self.plans.iter().any(|p| p.path == path) {
-            self.again.remove(&path); // left out in the options while it was read
-            return;
+        let again = self.again.remove(&path);
+        match self.plans.iter().find(|p| p.path == path) {
+            Some(p) if p.same_drive(&plan) => {}
+            Some(_) => return self.on_rescan(&path), // another drive by now, or a pool with other disks: that is read
+            None => {
+                self.held.remove(&path); // left out in the options while it was read, or gone
+                return;
+            }
         }
+        let held = self.held.remove(&path).unwrap_or_default();
         let known = self.eng.read().roots.iter().any(|r| r.path.eq_ignore_ascii_case(&path));
         if partial {
-            // An offline share, no access, or a pool without one of its disks.
+            // An offline share, no access, a drive that went away meanwhile, or a pool without one of its disks.
             win::log(&format!("{path} couldn't be read{}; trying again in {} minutes", if tree.unread() { "" } else { " whole" }, RETRY.as_secs() / 60));
             self.retry.insert(path.clone(), Instant::now() + RETRY);
         }
-        if !partial || (!known && !tree.unread()) {
+        if !partial || (plan.pool() && !known && !tree.unread()) {
             // Part of a pool is better than none, but without journal positions: it is read again at the next start.
             self.install(plan, tree, if partial { Vec::new() } else { sources });
             // Only the orders in use: once the last root is in, the index is laid out anew, which orders it.
@@ -889,7 +1084,7 @@ impl Updater {
         // Now what changed while it was read.
         self.waiting.add(held);
         self.first_waiting.get_or_insert_with(Instant::now);
-        if self.again.remove(&path) {
+        if again {
             self.on_rescan(&path);
         }
     }
@@ -905,8 +1100,9 @@ impl Updater {
         let out = excluded_entries(&part, self.opts.exclude.iter());
         part.kill_all(&out);
         let root = part.roots.last_mut().unwrap();
-        root.sources = sources;
         root.pool = plan.pool();
+        root.transient = !plan.pool() && !plan.sources.is_empty() && sources.is_empty();
+        root.sources = sources;
         let old = self.copies(|r| r.path.eq_ignore_ascii_case(&plan.path));
         let mut idx = self.eng.write();
         for (path, below) in &old {
@@ -922,10 +1118,25 @@ impl Updater {
         idx.roots.iter().filter(|r| of(r)).map(|r| (r.path.clone(), idx.below(r.entry))).collect()
     }
 
+    /// Takes roots out of the index, and says which.
+    fn take_out(&self, which: impl Fn(&Root) -> bool) -> Vec<String> {
+        let out = self.copies(which);
+        if !out.is_empty() {
+            let mut idx = self.eng.write();
+            for (path, below) in &out {
+                win::log(&format!("{path} isn't indexed any more"));
+                idx.roots.retain(|r| r.path != *path);
+                idx.bury(below);
+            }
+        }
+        out.into_iter().map(|r| r.0).collect()
+    }
+
     fn on_rescan(&mut self, root: &str) {
         // A pool may have got a disk since it was planned.
         self.plans = plan(&self.opts);
         let Some(p) = self.plans.iter().find(|p| p.path.eq_ignore_ascii_case(root)).cloned() else { return };
+        self.meet(&p);
         self.watch_root(&p, &[]);
         if !self.read_root(&p, None) {
             self.again.insert(p.path);
@@ -955,38 +1166,85 @@ impl Updater {
         }
     }
 
-    /// Takes roots out of the index that aren't asked for. A drive that isn't there now (or is locked) keeps its
-    /// files, as in Everything.
-    fn prune(&mut self) {
-        let skipped = |l: &str| self.opts.skip.iter().any(|s| s.trim_end_matches('\\').eq_ignore_ascii_case(l));
-        let away = |r: &Root| r.path.len() == 2 && r.path.ends_with(':') && !skipped(&r.path) && !volumes::readable(&r.path);
-        let gone = self.copies(|r| !self.plans.iter().any(|p| p.path.eq_ignore_ascii_case(&r.path)) && !away(r));
-        if gone.is_empty() {
-            return;
-        }
-        let mut idx = self.eng.write();
-        for (path, below) in &gone {
-            win::log(&format!("{path} isn't indexed any more"));
-            idx.roots.retain(|r| r.path != *path);
-            idx.bury(below);
-        }
+    /// Takes drives that aren't there out of the index because the window asks for it. True if any was.
+    fn on_forget(&mut self, roots: &[String]) -> bool {
+        self.plans = plan(&self.opts);
+        let out = self.take_out(|r| roots.iter().any(|x| x.eq_ignore_ascii_case(&r.path)) && !self.planned(&r.path));
+        out.iter().for_each(|root| self.leave(root));
+        self.note_away();
+        !out.is_empty()
     }
 
-    /// Plans again when a drive came or went (and twice more after: a new disk joins its pool a little later).
+    /// Takes roots out of the index that aren't asked for. A drive that isn't there now (or is locked) keeps its
+    /// files, as in Everything, unless it is one that is read whole when it comes back anyway.
+    fn prune(&mut self) {
+        let skipped = |l: &str| self.opts.skip.iter().any(|s| s.trim_end_matches('\\').eq_ignore_ascii_case(l));
+        let away = |r: &Root| is_letter(&r.path) && !skipped(&r.path) && !volumes::readable(&r.path);
+        let mut out = self.take_out(|r| !self.planned(&r.path) && (!away(r) || (r.transient && volumes::gone(&self.mounted, &r.path, None))));
+        // (A drive that is planned no more may only be busy: see `look_at_drives`.)
+        out.extend(self.seen.iter().filter(|(root, volume)| !self.planned(root) && (volume.is_none() || skipped(root))).map(|s| s.0.clone()));
+        out.iter().for_each(|root| self.leave(root));
+    }
+
+    /// Forgets a root that is gone or not wanted: nothing watches it any more, and what waited to be looked at doesn't.
+    /// (The index's journal positions are behind that, so it is seen when the drive is back.)
+    fn leave(&mut self, root: &str) {
+        self.end_watching(|r, _| r == root);
+        self.seen.remove(root);
+        self.held.remove(root);
+        self.again.remove(root);
+        self.retry.remove(root);
+        self.eng.set_status(|s| {
+            s.unread.retain(|r| r != root);
+            s.methods.retain(|m| m.0 != root);
+        });
+    }
+
+    /// Tells the window which drives of the index aren't there.
+    fn note_away(&self) {
+        let away: Vec<(String, u64)> = {
+            let idx = self.eng.read();
+            idx.roots.iter().filter(|r| !self.planned(&r.path)).map(|r| (r.path.clone(), idx.count_below(r.entry) as u64)).collect()
+        };
+        self.eng.set_status(|s| s.away = away);
+    }
+
     fn look_at_drives(&mut self) {
-        let now = volumes::mounted();
-        if now != self.mounted {
-            self.mounted = now;
-            let t = Instant::now();
-            self.replan = vec![t, t + Duration::from_secs(120), t + Duration::from_secs(1200)];
+        if let Some(now) = volumes::mounted().filter(|now| *now != self.mounted) {
+            self.mounts_changed(now);
+        }
+        // A drive the index has that is there, but was locked or busy when it was planned: again once it can be read.
+        let late: Vec<String> = self.eng.read().roots.iter().map(|r| r.path.clone()).filter(|r| is_letter(r) && !self.planned(r) && !volumes::gone(&self.mounted, r, None)).collect();
+        if late.iter().any(|r| volumes::readable(r)) {
+            self.replan.push(Instant::now());
         }
         let due = |t: &Instant| *t <= Instant::now();
         if self.replan.iter().any(due) {
             self.replan.retain(|t| !due(t));
             self.plans = plan(&self.opts);
+            self.prune();
             self.start_plans();
-            (self.eng.notify)();
         }
+        // What waits for a drive that wasn't there.
+        let back: Vec<String> = self.held.keys().filter(|r| !self.running.contains(*r) && there(r, self.seen.get(*r).and_then(|v| v.as_deref()))).cloned().collect();
+        for w in back.iter().filter_map(|r| self.held.remove(r)) {
+            self.waiting.add(w);
+            self.first_waiting.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Drives came or went: plans again now, and twice more later (a new disk joins its pool a little after it came).
+    /// Those that went aren't watched any more, whatever is planned: that misses a drive which is only busy.
+    fn mounts_changed(&mut self, now: Mounts) {
+        self.mounted = now;
+        let t = Instant::now();
+        self.replan = vec![t, t + Duration::from_secs(120), t + Duration::from_secs(1200)];
+        let gone = |root: &str, v: Option<&str>| volumes::gone(&self.mounted, root, v);
+        let left: Vec<String> = self.seen.iter().filter(|(root, v)| v.as_deref().is_some_and(|v| gone(root, Some(v)))).map(|s| s.0.clone()).collect();
+        // Their files stay in the index, but for a drive that is read whole when it comes back anyway, and those at a
+        // letter that another drive has now.
+        self.take_out(|r| left.contains(&r.path) && (r.transient || !gone(&r.path, None)));
+        left.iter().for_each(|root| self.leave(root));
     }
 
     fn retry_unread(&mut self) {
@@ -1008,22 +1266,42 @@ impl Updater {
         // Parents sort before their children, so a new folder is read whole once, by its parent's listing: what else
         // changed in it before now is in the index with that.
         let mut walked = HashSet::new();
+        // Roots whose drive went away meanwhile.
+        let mut away: BTreeSet<String> = BTreeSet::new();
         for f in &w.folders {
-            if is_excluded(&self.opts.exclude, f.as_bytes()) || covered(f, &walked) {
+            if is_excluded(&self.opts.exclude, f.as_bytes()) || covered(f, &walked) || away.iter().any(|root| is_under(f.as_bytes(), root.as_bytes())) {
                 continue;
             }
-            if !rescan_folder(&self.eng, f, &self.opts.exclude, &w.fresh, &mut walked) {
-                return; // stopping: the journal positions stay, so the next start looks at these folders again
+            match rescan_folder(&self.eng, f, &self.opts.exclude, &w.fresh, &mut walked) {
+                Looked::Done => {}
+                Looked::Stopped => return, // the journal positions stay, so the next start looks at these folders again
+                Looked::Away(root) => _ = away.insert(root),
             }
         }
-        // The index is now current up to these journal positions.
-        let mut idx = self.eng.write();
-        for ((root, vol), usn) in w.positions {
-            if let Some(r) = idx.roots.iter_mut().find(|r| r.path.eq_ignore_ascii_case(&root)) {
-                if let Some(s) = r.sources.iter_mut().find(|s| s.volume == vol) {
-                    s.next_usn = s.next_usn.max(usn);
-                }
+        // One that isn't there now may have gone at any moment before, and another drive may have been listed in its place.
+        let volume = |root: &str| self.seen.get(root).and_then(|v| v.as_deref());
+        for (root, _) in &w.read {
+            if !away.contains(root) && !there(root, volume(root)) {
+                away.insert(root.clone());
             }
+        }
+        // The index is now current up to these places in the journals.
+        let mut idx = self.eng.write();
+        let (left, read): (Vec<_>, Vec<_>) = w.read.into_iter().partition(|(root, _)| away.contains(root));
+        for (root, read) in read {
+            if let Some(r) = idx.roots.iter_mut().find(|r| r.path.eq_ignore_ascii_case(&root)) {
+                r.sources.iter_mut().for_each(|s| read.advance(s));
+            }
+        }
+        drop(idx);
+        // What a drive that went away has changed is looked at once it is back. (Not for one that has left altogether: its
+        // journal is read again then. Without a journal, its watcher has it read whole.)
+        for (root, read) in left.into_iter().filter(|(root, _)| self.seen.contains_key(root)) {
+            let held = self.held.entry(root.clone()).or_insert_with(|| {
+                let under = |f: &&String| is_under(f.as_bytes(), root.as_bytes());
+                Waiting { folders: w.folders.iter().filter(under).cloned().collect(), fresh: w.fresh.iter().filter(under).cloned().collect(), read: Vec::new() }
+            });
+            held.add_read(root, read);
         }
     }
 }
@@ -1053,22 +1331,7 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, opts: Options) {
     eng.set_status(|s| s.loaded = true);
     win::log(&format!("ready: {} MB", win::private_mb()));
 
-    let mut u = Updater {
-        plans: plan(&opts),
-        opts,
-        eng: eng.clone(),
-        seen: BTreeSet::new(),
-        watching: HashSet::new(),
-        running: BTreeSet::new(),
-        held: HashMap::new(),
-        again: BTreeSet::new(),
-        retry: HashMap::new(),
-        waiting: Waiting::default(),
-        first_waiting: None,
-        last_event: Instant::now(),
-        mounted: volumes::mounted(),
-        replan: Vec::new(),
-    };
+    let mut u = Updater::new(eng.clone(), opts);
     u.prune();
     u.start_plans();
 
@@ -1081,7 +1344,7 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, opts: Options) {
     loop {
         let stopping = eng.stop.load(Ordering::Relaxed);
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Job::Dirty { root, folders, fresh, position }) => u.on_dirty(root, folders, fresh, position),
+            Ok(Job::Dirty { root, folders, fresh, read }) => u.on_dirty(root, folders, fresh, read),
             Ok(Job::Indexed { plan, tree, sources, method, partial }) if !stopping => {
                 u.on_indexed(plan, tree, sources, method, partial);
                 (eng.notify)();
@@ -1096,6 +1359,13 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, opts: Options) {
             Ok(Job::Reconfigure(new)) => {
                 u.on_reconfigure(new);
                 (eng.notify)();
+            }
+            Ok(Job::Forget(roots)) => {
+                if u.on_forget(&roots) {
+                    // (At once: they must not be back after a crash.)
+                    saved_changes = save(&eng);
+                    last_save = Instant::now();
+                }
             }
             Ok(Job::Save) => {
                 saved_changes = save(&eng);
@@ -1283,6 +1553,236 @@ mod tests {
             let _ = std::fs::remove_dir_all(d);
         }
         let _ = std::fs::remove_file(&db);
+    }
+
+    fn source(volume: &str, prefix: &str, journal_id: u64, next_usn: i64) -> Source {
+        Source { volume: volume.into(), prefix: prefix.into(), journal_id, next_usn }
+    }
+
+    /// A drive (`1:`: a letter no PC has) with journals on these volumes and folders of them.
+    fn drive(path: &str, volume: &str, sources: &[(&str, &str)]) -> Plan {
+        let sources = sources.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect();
+        Plan { path: path.into(), label: String::new(), volume: Some(volume.into()), members: Vec::new(), sources }
+    }
+
+    #[test]
+    fn when_a_root_is_read() {
+        let active = |id, first, next| move |_: &str| Now::Active { id, first, next };
+        let journal = active(7, 100, 900);
+        let ntfs = drive("1:", "a", &[("a", "")]);
+        let saved = |sources: &[Source]| Some(Root { path: "1:".into(), sources: sources.to_vec(), ..Default::default() });
+        let at = |id, usn| saved(&[source("a", "", id, usn)]);
+        // Not in the index yet; in it, from where the journal goes on.
+        assert!(!up_to_date(None, &ntfs, true, journal));
+        for came in [true, false] {
+            assert!(up_to_date(at(7, 500).as_ref(), &ntfs, came, journal), "the same drive, came: {came}");
+        }
+        assert!(up_to_date(at(7, 100).as_ref(), &ntfs, true, journal) && up_to_date(at(7, 900).as_ref(), &ntfs, true, journal));
+        // The journal was made anew, no longer reaches back, is behind that point, or is gone.
+        for (r, now) in [(at(6, 500), journal("")), (at(7, 99), journal("")), (at(7, 901), journal("")), (at(7, 500), Now::Off)] {
+            assert!(!up_to_date(r.as_ref(), &ntfs, true, |_| now), "{r:?} {now:?}");
+            assert!(up_to_date(r.as_ref(), &ntfs, false, |_| now), "its watcher asks for it while it is there");
+        }
+        assert!(up_to_date(at(7, 500).as_ref(), &ntfs, true, |_| Now::Unknown), "busy: its watcher finds out");
+        // Another drive at the letter, with a journal or without.
+        for now in [journal(""), Now::Off] {
+            assert!(!up_to_date(at(7, 500).as_ref(), &drive("1:", "b", &[("b", "")]), true, |_| now));
+        }
+        assert!(!up_to_date(at(7, 500).as_ref(), &drive("1:", "b", &[]), true, journal), "one of another file system");
+        // Without a journal: read when it comes (at a start, back after it was away, another one at its letter), then watched.
+        for (p, now) in [(drive("1:", "a", &[]), journal("")), (ntfs.clone(), Now::Off), (ntfs.clone(), Now::Unknown)] {
+            assert!(!up_to_date(saved(&[]).as_ref(), &p, true, |_| now) && up_to_date(saved(&[]).as_ref(), &p, false, |_| now), "{now:?}");
+        }
+        assert!(!up_to_date(saved(&[]).as_ref(), &ntfs, false, journal), "it has a journal by now");
+        // A pool, with a disk more, one less, one that was taken out and put back in, and one without a journal.
+        let part = |v: &'static str, p: &'static str| (v, p);
+        let pool = |parts: &[(&str, &str)]| drive("1:", "pool", parts);
+        let both = saved(&[source("a", r"\PoolPart.1", 7, 500), source("b", r"\PoolPart.2", 7, 600)]);
+        let (a, b, c) = (part("a", r"\PoolPart.1"), part("b", r"\PoolPart.2"), part("c", r"\PoolPart.3"));
+        for came in [true, false] {
+            assert!(up_to_date(both.as_ref(), &pool(&[a, b]), came, journal));
+            assert!(!up_to_date(both.as_ref(), &pool(&[a, b, c]), came, journal), "one more");
+            assert!(!up_to_date(both.as_ref(), &pool(&[a]), came, journal), "one less");
+            assert!(!up_to_date(both.as_ref(), &pool(&[a, ("b", r"\PoolPart.9")]), came, journal), "in again");
+        }
+        assert!(!up_to_date(both.as_ref(), &pool(&[a, b]), true, |v| if v == "b" { Now::Active { id: 8, first: 0, next: 900 } } else { journal(v) }), "one journal lost");
+        let quiet = |v: &str| if v == "c" { Now::Off } else { journal(v) };
+        assert!(!up_to_date(both.as_ref(), &pool(&[a, b, c]), true, quiet) && up_to_date(both.as_ref(), &pool(&[a, b, c]), false, quiet), "one without a journal");
+    }
+
+    /// The index never claims to be further in a journal than what has been looked at.
+    #[test]
+    fn journal_positions_leave_no_gaps() {
+        let span = |journal, from, to| Span { volume: "a".into(), journal, from, to };
+        let mut s = source("a", "", 7, 100);
+        for (read, at) in [(span(7, 100, 150), 150), (span(7, 120, 140), 150), (span(7, 151, 200), 150), (span(8, 150, 300), 150), (span(7, 150, 200), 200), (span(7, 90, 260), 260)] {
+            read.advance(&mut s);
+            assert_eq!(s.next_usn, at, "{read:?}");
+        }
+        span(7, 260, 900).advance(&mut Source { volume: "b".into(), ..s.clone() });
+        let mut w = Waiting::default();
+        for (root, read) in [("1:", span(7, 1, 5)), ("2:", span(7, 1, 3)), ("1:", span(7, 5, 9)), ("1:", span(7, 10, 12)), ("1:", span(8, 12, 13))] {
+            w.add_read(root.into(), read);
+        }
+        let kept: Vec<_> = w.read.iter().map(|(r, s)| (r.as_str(), s.journal, s.from, s.to)).collect();
+        assert_eq!(kept, [("1:", 7, 1, 9), ("2:", 7, 1, 3), ("1:", 7, 10, 12), ("1:", 8, 12, 13)]);
+    }
+
+    /// An updater without its loop, for an index saved nowhere, that has none of this PC's drives.
+    fn idle_updater() -> (Updater, Receiver<Job>) {
+        let opts = Options { skip: ('A'..='Z').map(|c| format!("{c}:")).collect(), ..Default::default() };
+        let (eng, rx) = Engine::new(std::env::temp_dir().join("sf-engine-none.db"), Box::new(|| {}));
+        (Updater::new(eng, opts), rx)
+    }
+
+    fn until(what: &str, ok: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !ok() {
+            assert!(t.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn drives_that_come_and_go() {
+        let (mut u, rx) = idle_updater();
+        let mounts = |at: &[(&str, &str)]| at.iter().map(|(v, l)| (v.to_string(), Some(vec![format!(r"{l}\")]))).collect::<Mounts>();
+        // One with a journal, an image without one, a FAT drive, and one whose letter another drive gets.
+        let plans = [drive("1:", "a", &[("a", "")]), drive("2:", "b", &[("b", "")]), drive("3:", "c", &[]), drive("4:", "d", &[("d", "")])];
+        u.mounted = mounts(&[("a", "1:"), ("b", "2:"), ("c", "3:"), ("d", "4:")]);
+        for p in &plans {
+            let mut idx = u.eng.write();
+            let top = idx.add_root(&p.path, Meta::default());
+            idx.push(top, b"file.txt", Meta::default());
+            let r = idx.roots.last_mut().unwrap();
+            r.transient = p.path == "2:";
+            if !r.transient && !p.sources.is_empty() {
+                r.sources = vec![source(p.volume.as_ref().unwrap(), "", 7, 100)];
+            }
+            drop(idx);
+            assert!(u.meet(p), "seen for the first time");
+            assert!(!u.meet(p), "still there");
+            u.watch_root(p, &[source(p.volume.as_ref().unwrap(), "", 7, 100)]);
+        }
+        u.plans = plans.to_vec();
+        assert_eq!(u.watching.len(), 4);
+        let roots = |u: &Updater| u.eng.read().roots.iter().map(|r| r.path.clone()).collect::<Vec<_>>();
+        u.held.insert("1:".into(), Waiting::default());
+        // Windows can't say where one is: nothing has gone.
+        let mut unsure = u.mounted.clone();
+        unsure[0].1 = None;
+        u.mounts_changed(unsure);
+        assert_eq!((roots(&u).len(), u.watching.len()), (4, 4));
+
+        u.mounts_changed(mounts(&[("e", "4:"), ("f", "5:")]));
+        u.plans = vec![drive("4:", "e", &[("e", "")])];
+        assert_eq!(roots(&u), ["1:", "3:"], "the image is out, and what another drive's letter had");
+        assert!(u.watching.is_empty() && u.seen.is_empty() && u.held.is_empty() && !u.replan.is_empty());
+        until("the watchers end", || Arc::strong_count(&u.eng) == 1);
+        u.note_away();
+        assert_eq!(u.eng.status().away, [("1:".to_string(), 1), ("3:".to_string(), 1)]);
+        // Back: read again without a journal; with one, where the index stopped is asked for.
+        assert!(plans.iter().all(|p| u.meet(p)));
+        assert!(u.meet(&drive("3:", "x", &[])), "another drive at the same letter");
+        assert!(rx.try_iter().all(|j| matches!(j, Job::Rescan(_))));
+
+        // What isn't there can be taken out, for good; what is planned can't.
+        assert!(!u.on_forget(&["9:".into()]));
+        assert!(u.on_forget(&["3:".into()]));
+        assert_eq!((roots(&u), u.eng.status().away), (vec!["1:".to_string()], vec![("1:".to_string(), 1)]));
+        // A start without the image: it isn't kept; the others are.
+        for (root, transient) in [("2:", true), ("3:", false)] {
+            let mut idx = u.eng.write();
+            idx.add_root(root, Meta::default());
+            idx.roots.last_mut().unwrap().transient = transient;
+        }
+        u.prune();
+        assert_eq!(roots(&u), ["1:", "3:"]);
+    }
+
+    /// The second drive that comes to a letter was taken for the first, and never read.
+    #[test]
+    fn another_drive_at_the_same_letter_is_read() {
+        let (mut u, rx) = idle_updater();
+        u.eng.write().add_root("1:", Meta::default());
+        let reads = |u: &mut Updater, volume: &str| {
+            u.plans = vec![drive("1:", volume, &[])];
+            u.start_plans();
+            let reading = !u.running.is_empty();
+            while !u.running.is_empty() {
+                if let Job::Indexed { plan, tree, sources, method, partial } = rx.recv_timeout(Duration::from_secs(60)).unwrap() {
+                    assert!(partial, "there is no such drive");
+                    u.on_indexed(plan, tree, sources, method, partial);
+                }
+            }
+            reading
+        };
+        assert!(reads(&mut u, "a"), "the first look");
+        assert!(!reads(&mut u, "a"), "still the same");
+        assert!(reads(&mut u, "b"), "another one");
+        assert!(!reads(&mut u, "b"));
+        assert_eq!(u.watching.len(), 1, "one watcher a letter");
+        u.leave("1:");
+        assert!(reads(&mut u, "b"), "back after it was away");
+        u.leave("1:");
+    }
+
+    /// A drive that goes away while its changes are looked at: they wait, and the index doesn't claim to have them.
+    #[test]
+    fn a_drive_vanishes_in_the_middle() {
+        let dir = std::env::temp_dir().join(format!("sf-engine3-{}", std::process::id()));
+        let elsewhere = dir.with_extension("away");
+        for d in [&dir, &elsewhere] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+        let (mut u, _rx) = idle_updater();
+        {
+            let mut idx = u.eng.write();
+            let top = idx.add_root(&root, Meta::default());
+            idx.push(top, b"sub", Meta { attr: ATTR_DIR, ..Default::default() });
+            let r = idx.roots.last_mut().unwrap();
+            (r.pool, r.sources) = (true, vec![source("a", "", 7, 100)]);
+        }
+        u.seen.insert(root.clone(), None);
+        let state = |u: &Updater| (u.eng.read().live, u.eng.read().roots[0].sources[0].next_usn, u.held.len());
+        let dirty = |u: &mut Updater, from, to| {
+            let read = Span { volume: "a".into(), journal: 7, from, to };
+            u.on_dirty(root.clone(), vec![format!(r"{root}\sub")], Vec::new(), Some(read));
+            u.apply_waiting();
+        };
+        std::fs::rename(&dir, &elsewhere).unwrap();
+        dirty(&mut u, 100, 200);
+        assert_eq!(state(&u), (2, 100, 1), "nothing is taken for gone, or for looked at");
+        dirty(&mut u, 200, 300);
+        u.look_at_drives();
+        assert_eq!(state(&u), (2, 100, 1), "still away");
+        std::fs::rename(&elsewhere, &dir).unwrap();
+        std::fs::write(dir.join("sub").join("new.txt"), b"x").unwrap();
+        u.look_at_drives();
+        u.apply_waiting();
+        assert_eq!(state(&u), (3, 300, 0), "looked at now");
+        // Its files are gone while it is there: that is a change.
+        std::fs::remove_dir_all(dir.join("sub")).unwrap();
+        dirty(&mut u, 300, 400);
+        assert_eq!(state(&u), (1, 400, 0));
+
+        // The same while it is read whole: what was read isn't all of it, and doesn't replace what the index has.
+        for d in ["a", "b", "c"] {
+            std::fs::create_dir_all(dir.join(d).join("x")).unwrap();
+        }
+        let vanish = |_: &[u8]| {
+            let _ = std::fs::rename(&dir, &elsewhere);
+            false
+        };
+        let tree = scan::walk(root.as_bytes(), 1, &AtomicBool::new(false), &AtomicU64::new(0), &vanish);
+        assert!(tree.cut && tree.entries == 3 && !tree.unread());
+        let p = Plan { path: root.clone(), label: String::new(), volume: None, members: Vec::new(), sources: Vec::new() };
+        u.plans = vec![p.clone()];
+        u.on_indexed(p, tree, Vec::new(), Method::Folders, true);
+        assert_eq!((state(&u).0, u.eng.status().unread.len(), u.retry.len()), (1, 1, 1));
+        let _ = std::fs::remove_dir_all(&elsewhere);
     }
 
     #[test]

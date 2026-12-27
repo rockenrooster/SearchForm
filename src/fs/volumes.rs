@@ -5,11 +5,13 @@
 //! are plain NTFS with journals. So a pool is read through its members (about 30 times faster than through the
 //! pool) and kept current through the members' journals; duplicated files (on two members) show once.
 
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, MAX_PATH};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE, MAX_PATH,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW, FindNextVolumeW,
-    FindVolumeClose, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW,
-    OPEN_EXISTING,
+    FindVolumeClose, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNamesForVolumeNameW, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -146,7 +148,7 @@ pub fn volumes() -> Vec<Volume> {
 
 fn describe(guid: &str) -> Volume {
     let w = wide(guid);
-    let mut v = Volume { guid: guid.to_string(), mounts: mounts_of(guid), ..Default::default() };
+    let mut v = Volume { guid: guid.to_string(), mounts: mounts_of(guid).unwrap_or_default(), ..Default::default() };
     // SAFETY: NUL-terminated root path.
     v.drive_type = unsafe { GetDriveTypeW(w.as_ptr()) };
     let (mut label, mut fs) = ([0u16; 261], [0u16; 261]);
@@ -192,40 +194,65 @@ fn describe(guid: &str) -> Volume {
     v
 }
 
-/// The volumes there are and where each is mounted, from Windows' mount manager alone: cheap, and no disk is
-/// woken, so it can be looked at every few seconds for a drive that came or went.
-pub fn mounted() -> Vec<(String, Vec<String>)> {
+/// The volumes there are and where each is mounted (None: Windows couldn't say just then).
+pub type Mounts = Vec<(String, Option<Vec<String>>)>;
+
+/// [`Mounts`] now, from Windows' mount manager alone: cheap, and no disk is woken, so it can be looked at every few
+/// seconds for a drive that came or went. None if the list isn't whole: a drive missing from it needn't be gone.
+pub fn mounted() -> Option<Mounts> {
     let mut out = Vec::new();
     let mut name = [0u16; MAX_PATH as usize + 1];
     // SAFETY: as in `volumes`.
     let find = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
     if find == INVALID_HANDLE_VALUE {
-        return out;
+        return None;
     }
-    loop {
+    let whole = loop {
         let guid = from_wide(&name);
         let mounts = mounts_of(&guid);
         out.push((guid, mounts));
         // SAFETY: as in `volumes`.
         if unsafe { FindNextVolumeW(find, name.as_mut_ptr(), name.len() as u32) } == 0 {
-            break;
+            // SAFETY: plain call.
+            break unsafe { GetLastError() } == ERROR_NO_MORE_FILES;
         }
-    }
+    };
     // SAFETY: opened above.
     unsafe { FindVolumeClose(find) };
     out.sort();
-    out
+    whole.then_some(out)
 }
 
-fn mounts_of(guid: &str) -> Vec<String> {
+/// Has `volume` (any volume, if None) gone from this letter (`E:`) for certain?
+pub fn gone(mounts: &Mounts, letter: &str, volume: Option<&str>) -> bool {
+    let here = |m: &Option<Vec<String>>| m.as_ref().is_none_or(|m| m.iter().any(|p| p.trim_end_matches('\\').eq_ignore_ascii_case(letter)));
+    !mounts.iter().any(|(v, m)| volume.is_none_or(|w| w == v) && here(m))
+}
+
+/// The volume at this letter now, as the mount manager names it.
+pub fn volume_at(letter: &str) -> Option<String> {
+    let (at, mut name) = (wide(&format!("{letter}\\")), [0u16; 64]);
+    // SAFETY: a NUL-terminated path; the buffer and its length.
+    (unsafe { GetVolumeNameForVolumeMountPointW(at.as_ptr(), name.as_mut_ptr(), name.len() as u32) } != 0).then(|| from_wide(&name))
+}
+
+/// Where a volume is mounted: nowhere, if Windows doesn't know it any more; None if it couldn't say.
+fn mounts_of(guid: &str) -> Option<Vec<String>> {
     let w = wide(guid);
     let mut paths = vec![0u16; 1024];
-    let mut len = 0u32;
-    // SAFETY: buffer and its length.
-    if unsafe { GetVolumePathNamesForVolumeNameW(w.as_ptr(), paths.as_mut_ptr(), paths.len() as u32, &mut len) } == 0 {
-        return Vec::new();
+    loop {
+        let mut len = 0u32;
+        // SAFETY: buffer and its length.
+        if unsafe { GetVolumePathNamesForVolumeNameW(w.as_ptr(), paths.as_mut_ptr(), paths.len() as u32, &mut len) } != 0 {
+            return Some(paths[..len as usize].split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect());
+        }
+        // SAFETY: plain call.
+        match unsafe { GetLastError() } {
+            ERROR_MORE_DATA if len as usize > paths.len() => paths.resize(len as usize, 0),
+            ERROR_FILE_NOT_FOUND => return Some(Vec::new()),
+            _ => return None,
+        }
     }
-    paths[..len as usize].split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
 }
 
 /// Is there a drive at this letter (`E:`) that can be read now (there, not locked, with a disc in it)?
@@ -306,5 +333,24 @@ mod tests {
             eprintln!("pool {} ({}): {:?}", p.letter, p.label, p.members.iter().map(|m| &m.label).collect::<Vec<_>>());
             assert!(!p.members.is_empty(), "pool {} has no members", p.letter);
         }
+        let mounts = mounted().expect("the mount manager's list");
+        assert!(!gone(&mounts, "c:", Some(&c.guid)) && !gone(&mounts, "C:", None), "{mounts:?}");
+        assert_eq!(volume_at("C:").as_deref(), Some(c.guid.as_str()));
+        assert_eq!(volume_at("1:"), None);
+    }
+
+    /// A drive is only gone if the mount manager says so.
+    #[test]
+    fn gone_for_certain() {
+        let at = |v: &str, m: &[&str]| (v.to_string(), Some(m.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
+        let mounts = vec![at("a", &["E:\\", "C:\\mnt\\"]), at("b", &["F:\\"]), at("c", &[])];
+        assert!(!gone(&mounts, "E:", Some("a")) && !gone(&mounts, "e:", None));
+        assert!(gone(&mounts, "E:", Some("b")), "another volume is at this letter");
+        assert!(gone(&mounts, "F:", Some("a")), "it has another letter now");
+        assert!(gone(&mounts, "G:", None) && gone(&mounts, "E:", Some("c")) && gone(&mounts, "E:", Some("d")));
+        // One that Windows couldn't name isn't known to have gone, nor is the letter known to be free.
+        let unsure = vec![("a".to_string(), None), at("b", &["F:\\"])];
+        assert!(!gone(&unsure, "E:", Some("a")) && !gone(&unsure, "E:", None));
+        assert!(gone(&unsure, "E:", Some("b")));
     }
 }

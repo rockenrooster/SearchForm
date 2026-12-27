@@ -2,8 +2,6 @@
 //! `ReadDirectoryChangesW` on the root, recursive. Each change marks the changed item's folder; an overflowed
 //! buffer means changes were missed, so the whole root is listed again.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_RENAMED_NEW_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
@@ -26,8 +24,8 @@ pub enum Change {
     Overflow,
 }
 
-/// Watches `root` until `stop` is set. Returns false if the folder couldn't be watched.
-pub fn watch(root: &str, stop: &AtomicBool, on_change: &dyn Fn(Change)) -> bool {
+/// Watches `root` until `stop` says so. Returns false if the folder couldn't be watched.
+pub fn watch(root: &str, stop: &dyn Fn() -> bool, on_change: &dyn Fn(Change)) -> bool {
     let path = long_path(root.as_bytes());
     // SAFETY: NUL-terminated path; closed below.
     let h = unsafe {
@@ -56,7 +54,7 @@ pub fn watch(root: &str, stop: &AtomicBool, on_change: &dyn Fn(Change)) -> bool 
     let base = root.trim_end_matches('\\').to_string();
     let mut ok = true;
     let mut started_once = false;
-    while !stop.load(Ordering::Relaxed) {
+    while !stop() {
         let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
         ov.hEvent = event;
         // SAFETY: the buffer and OVERLAPPED outlive the request (waited for or cancelled below).
@@ -77,7 +75,7 @@ pub fn watch(root: &str, stop: &AtomicBool, on_change: &dyn Fn(Change)) -> bool 
             if unsafe { WaitForSingleObject(event, 1000) } == WAIT_OBJECT_0 {
                 break;
             }
-            if stop.load(Ordering::Relaxed) {
+            if stop() {
                 // SAFETY: cancel our own request, then wait for it to finish with the buffer.
                 unsafe {
                     CancelIoEx(h, &ov);
@@ -86,7 +84,7 @@ pub fn watch(root: &str, stop: &AtomicBool, on_change: &dyn Fn(Change)) -> bool 
                 break;
             }
         }
-        if stop.load(Ordering::Relaxed) {
+        if stop() {
             break;
         }
         // SAFETY: the request has completed.
