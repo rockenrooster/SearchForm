@@ -2,6 +2,8 @@
 //! `ReadDirectoryChangesW` on the root, recursive. Each change marks the changed item's folder; an overflowed
 //! buffer means changes were missed, so the whole root is listed again.
 
+use std::time::Duration;
+
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NO_SYSTEM_RESOURCES, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_ENOUGH_QUOTA, GetLastError, INVALID_HANDLE_VALUE,
     WAIT_OBJECT_0,
@@ -151,6 +153,9 @@ fn watch_with(size: usize, root: &str, stop: &dyn Fn() -> bool, on_change: &dyn 
         folders.sort();
         folders.dedup();
         on_change(Change::Folders(folders, fresh));
+        // Windows keeps what happens meanwhile, and a drive that is written to all the time is asked ten times a second,
+        // not for every change. (A small buffer is full sooner.)
+        std::thread::sleep(Duration::from_millis(if size > SMALL { 100 } else { 20 }));
     }
     // SAFETY: opened above.
     unsafe {
@@ -170,7 +175,7 @@ fn watch_with(size: usize, root: &str, stop: &dyn Fn() -> bool, on_change: &dyn 
 mod tests {
     use super::*;
     use std::cell::RefCell;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     /// Hundreds of changes at once, while the watcher is busy with the first one: none are lost.
     #[test]

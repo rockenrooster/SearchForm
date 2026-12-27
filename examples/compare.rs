@@ -210,7 +210,7 @@ fn main() {
     let db = folder.with_extension("db");
     let eng = Engine::start(opts, db.clone(), Box::new(|| {}));
     let ours = |text: &str| -> Result<BTreeSet<String>, String> {
-        let r = eng.search(&Query { text: text.to_string(), filter: String::new(), mods, sort: SortKey::Name, desc: false });
+        let r = eng.search(&Query { text: text.to_string(), filter: String::new(), mods, sort: SortKey::Name, desc: false, refresh: false });
         if let Some(e) = r.error {
             return Err(e);
         }

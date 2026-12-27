@@ -117,6 +117,13 @@ pub fn background_pool() -> &'static rayon::ThreadPool {
     })
 }
 
+/// Four threads for searches that the window makes by itself: nobody waits for those, and waking every thread of a large
+/// PC for each costs more than it brings. (Not at the lowest priority: someone's next search waits until one is done.)
+pub fn refresh_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(4).thread_name(|i| format!("refresh {i}")).build().expect("refresh pool"))
+}
+
 /// This process's private memory (commit), in MB.
 pub fn private_mb() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};

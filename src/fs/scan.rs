@@ -13,8 +13,8 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo, GetFileInformationByHandleEx, OPEN_EXISTING, SYNCHRONIZE,
+    CreateFileW, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileBasicInfo, FileFullDirectoryInfo, GetFileInformationByHandleEx, OPEN_EXISTING, SYNCHRONIZE,
 };
 
 use crate::index::{ATTR_DIR, ATTR_REPARSE, Index, Meta, NONE, cmp_name, push_wtf8, wtf8_to_wide};
@@ -64,10 +64,25 @@ pub fn long_path(path: &[u8]) -> Vec<u16> {
     wtf8_to_wide(&p, true)
 }
 
+/// Lists one folder, as [`list_dir`] does, with its own dates and attributes (None if the service listed it).
+pub fn list_folder(path: &[u8], buf: &mut Vec<u64>) -> std::io::Result<(Listing, Option<Meta>)> {
+    let mut own = None;
+    let listing = list_with(path, buf, |h| own = own_meta(h))?;
+    Ok((listing, own))
+}
+
 /// Lists one folder (`path` is WTF-8). `buf` is reused between calls. A folder this user may not open is listed by the
 /// SearchForm service, if that is installed.
 pub fn list_dir(path: &[u8], buf: &mut Vec<u64>) -> std::io::Result<Listing> {
-    open_dir(path).and_then(|h| entries(h, buf)).or_else(|e| match e.raw_os_error() {
+    list_with(path, buf, |_| ())
+}
+
+fn list_with(path: &[u8], buf: &mut Vec<u64>, opened: impl FnOnce(HANDLE)) -> std::io::Result<Listing> {
+    let own = open_dir(path).and_then(|h| {
+        opened(h);
+        entries(h, buf)
+    });
+    own.or_else(|e| match e.raw_os_error() {
         Some(x) if x == ERROR_ACCESS_DENIED as i32 => super::mft::list_via_service(path).map_err(|_| e),
         _ => Err(e),
     })
@@ -199,6 +214,14 @@ fn entries(h: HANDLE, buf: &mut Vec<u64>) -> std::io::Result<Listing> {
     // SAFETY: the caller opened it, for this.
     unsafe { CloseHandle(h) };
     result.map(|()| out)
+}
+
+/// An open folder's own dates and attributes.
+fn own_meta(h: HANDLE) -> Option<Meta> {
+    let mut i = FILE_BASIC_INFO::default();
+    // SAFETY: a struct out-parameter of the stated size.
+    let ok = unsafe { GetFileInformationByHandleEx(h, FileBasicInfo, (&mut i as *mut FILE_BASIC_INFO).cast(), std::mem::size_of::<FILE_BASIC_INFO>() as u32) };
+    (ok != 0).then(|| Meta { size: 0, mtime: i.LastWriteTime.max(0) as u64, ctime: i.CreationTime.max(0) as u64, attr: i.FileAttributes })
 }
 
 /// A file or folder's own size, dates and attributes.
@@ -496,6 +519,9 @@ mod tests {
         assert_eq!(idx.size(1), 1005);
         assert_eq!(idx.size(2), 5);
         assert!(list_dir(format!("{root}\\missing").as_bytes(), &mut Vec::new()).is_err());
+        let (listing, own) = list_folder(format!("{root}\\a").as_bytes(), &mut Vec::new()).unwrap();
+        assert_eq!((listing.items.len(), own), (2, stat(format!("{root}\\a").as_bytes())));
+        assert!(own.is_some_and(|m| m.attr & ATTR_DIR != 0 && m.mtime != 0 && m.ctime != 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

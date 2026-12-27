@@ -119,8 +119,11 @@ struct Searcher {
 }
 
 impl Searcher {
-    fn submit(&self, seq: u64, q: Query) {
-        *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = Some((seq, q));
+    fn submit(&self, seq: u64, mut q: Query) {
+        let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        // (A refresh in place of a search that hasn't begun: that one is still someone's.)
+        q.refresh &= slot.as_ref().is_none_or(|waiting| waiting.1.refresh);
+        *slot = Some((seq, q));
         self.ready.notify_one();
     }
 }
@@ -222,12 +225,18 @@ impl App {
             mods: Mods { case: s.match_case, path: s.match_path, whole_word: s.whole_word, whole_name: false, regex: s.regex, diacritics: s.match_diacritics },
             sort: s.sort,
             desc: s.sort_desc,
+            refresh: false,
         }
     }
 
     fn search(&mut self) {
+        self.submit(false);
+    }
+
+    /// `refresh`: by itself, because the index changed.
+    fn submit(&mut self, refresh: bool) {
         self.seq += 1;
-        self.searcher.submit(self.seq, self.query());
+        self.searcher.submit(self.seq, Query { refresh, ..self.query() });
         self.stale = false;
     }
 
@@ -246,6 +255,7 @@ impl App {
         if seq != self.seq || self.renaming.is_some() {
             return;
         }
+        let q = Query { refresh: false, ..q }; // (the same search, whoever wanted it)
         let same = self.shown.as_ref() == Some(&q);
         // The same search again (the index changed): the selection and the focus stay on the same files, or on
         // everything if everything was selected.
@@ -585,9 +595,7 @@ impl App {
         // The WM_SIZE of a restored window came while the state was borrowed (this call): it was skipped.
         self.layout();
         self.visible = true;
-        if self.stale || self.shown.is_none() {
-            self.search();
-        }
+        self.search(); // (someone is here: what has changed comes in now)
     }
 
     fn hide(&mut self) {
@@ -1519,7 +1527,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
                         }
                         a.refresh_armed = false;
                         if a.visible {
-                            a.search();
+                            a.submit(true);
                         } else {
                             a.stale = true;
                         }

@@ -145,7 +145,7 @@ fn main() {
             }
             eprintln!("ready after {:.1?}; {} live entries; private memory {} MB", t.elapsed(), eng.index.read().unwrap().live, private_mb());
             for text in args[2..].iter() {
-                let q = Query { text: text.clone(), filter: String::new(), mods: Default::default(), sort: sort::SortKey::Name, desc: false };
+                let q = Query { text: text.clone(), filter: String::new(), mods: Default::default(), sort: sort::SortKey::Name, desc: false, refresh: false };
                 let mut times = Vec::new();
                 let mut n = 0;
                 for _ in 0..9 {

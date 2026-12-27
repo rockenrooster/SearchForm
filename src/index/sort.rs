@@ -168,6 +168,20 @@ impl Order {
             self.stale.set(e);
         }
     }
+
+    /// Which of `hits` are new or changed since this order was made, for an index of `n` entries.
+    fn since(&self, n: usize, hits: &Bits) -> Vec<u32> {
+        let mut v: Vec<u32> = self.stale.iter().filter(|&e| hits.get(e)).map(|e| e as u32).collect();
+        v.extend((self.upto as usize..n).filter(|&e| hits.get(e)).map(|e| e as u32));
+        v
+    }
+
+    /// Is an entry one of `hits`, and where it was? (Looked up once for each of ten million.)
+    fn still(&self, hits: &Bits) -> impl Fn(u32) -> bool + Sync + use<> {
+        let mut b = hits.clone();
+        b.and_not(&self.stale);
+        move |e| b.get(e as usize)
+    }
 }
 
 #[derive(Default, Clone)]
@@ -256,19 +270,13 @@ pub fn build(idx: &Index, keys: &[SortKey]) -> Vec<(SortKey, Order)> {
 pub fn fold(idx: &Index, key: SortKey) -> Option<Order> {
     let order = idx.sorts.get(key)?;
     let n = idx.len();
-    let upto = order.upto as usize;
-    let main = par_filter(&order.ids, |e| idx.alive.get(e as usize) && !order.stale.get(e as usize));
-    let mut extra: Vec<u32> = order.stale.iter().filter(|&e| idx.alive.get(e)).map(|e| e as u32).collect();
-    extra.extend((upto..n).filter(|&e| idx.alive.get(e)).map(|e| e as u32));
-    let ids = if extra.is_empty() {
-        main
-    } else if key == SortKey::Path && extra.len() > 1 << 16 {
-        path_order(idx) // (less work than building that many paths)
-    } else {
-        sort_ids(idx, &mut extra, key);
-        merge(idx, key, &main, &extra)
-    };
-    Some(Order::new(ids, n))
+    let mut extra = order.since(n, &idx.alive);
+    if key == SortKey::Path && extra.len() > 1 << 16 {
+        return Some(Order::new(path_order(idx), n)); // (less work than building that many paths)
+    }
+    sort_ids(idx, &mut extra, key);
+    let p = Patched::new(idx, key, &order.ids, order.still(&idx.alive), extra);
+    Some(Order { ids: Arc::new(Packed::new(p.iter(false), n)), upto: n as u32, stale: Bits::new(n) })
 }
 
 /// Every live entry, depth first, each folder's children by name.
@@ -439,6 +447,90 @@ fn prefix_key(name: &[u8]) -> u64 {
     u64::from_be_bytes(k)
 }
 
+/// The index's own order, but for the few entries that came, went or changed since it was made: everything there is, while
+/// files change. (Copying ten million ids for that costs more than finding them, and a window shows fifty.)
+struct Patched {
+    order: Arc<Packed>,
+    /// The places in it that don't count, each less the number of those before it.
+    out: Vec<u32>,
+    /// The entries put in between, and the rows they are at.
+    extra: Vec<u32>,
+    at: Vec<u32>,
+}
+
+impl Patched {
+    /// `order` without the entries that don't pass `keep`, and with `extra` (in `key` order).
+    fn new(idx: &Index, key: SortKey, order: &Arc<Packed>, keep: impl Fn(u32) -> bool + Sync, extra: Vec<u32>) -> Patched {
+        const PART: usize = 1 << 16;
+        let gone = |start: usize| {
+            let (mut gone, mut i) = (Vec::new(), start as u32);
+            order.each(start..(start + PART).min(order.len()), |e| {
+                if !keep(e) {
+                    gone.push(i);
+                }
+                i += 1;
+            });
+            gone
+        };
+        let out: Vec<Vec<u32>> = (0..order.len()).into_par_iter().step_by(PART).map(gone).collect();
+        let out = out.into_iter().flatten().zip(0..).map(|(place, before)| place - before).collect();
+        let mut p = Patched { order: order.clone(), out, extra: Vec::new(), at: Vec::new() };
+        let kept = p.len();
+        // Each finds its row by binary search, comparing only with entries that are in their right places.
+        let row = |&x: &u32| {
+            let (mut lo, mut hi) = (0, kept);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if cmp_by(idx, key, p.kept(mid), x) == Ordering::Less { lo = mid + 1 } else { hi = mid }
+            }
+            lo as u32
+        };
+        let at: Vec<u32> = extra.par_iter().map(row).collect();
+        p.at = at.into_iter().zip(0..).map(|(row, before)| row + before).collect();
+        p.extra = extra;
+        p
+    }
+
+    fn len(&self) -> usize {
+        self.order.len() - self.out.len() + self.extra.len()
+    }
+
+    /// Entry `i` of the order without those that don't count.
+    fn kept(&self, i: usize) -> u32 {
+        self.order.get(i + self.out.partition_point(|&o| o as usize <= i))
+    }
+
+    fn get(&self, row: usize) -> u32 {
+        let before = self.at.partition_point(|&a| (a as usize) < row);
+        if self.at.get(before) == Some(&(row as u32)) { self.extra[before] } else { self.kept(row - before) }
+    }
+
+    /// All of it, forwards or backwards: [`Patched::get`] for one row after the other, without searching for each.
+    fn iter(&self, rev: bool) -> impl ExactSizeIterator<Item = u32> + '_ {
+        // From where it was, on or back to the first in `v` that isn't `before`.
+        fn step(v: &[u32], mut i: usize, before: impl Fn(usize) -> bool) -> usize {
+            while i < v.len() && before(v[i] as usize) {
+                i += 1;
+            }
+            while i > 0 && !before(v[i - 1] as usize) {
+                i -= 1;
+            }
+            i
+        }
+        let (n, mut extra, mut out) = (self.len(), 0, 0);
+        (0..n).map(move |row| {
+            let row = if rev { n - 1 - row } else { row };
+            extra = step(&self.at, extra, |a| a < row);
+            if self.at.get(extra) == Some(&(row as u32)) {
+                return self.extra[extra];
+            }
+            let i = row - extra;
+            out = step(&self.out, out, |o| o <= i);
+            self.order.get(i + out)
+        })
+    }
+}
+
 /// Result ids in order: possibly the index's own presorted order (shared, not copied), read backwards for a
 /// descending sort.
 #[derive(Clone, Default)]
@@ -454,6 +546,7 @@ enum Held {
     Own(Arc<Vec<u32>>),
     /// The index's own order.
     Order(Arc<Packed>),
+    Patched(Arc<Patched>),
 }
 
 impl Default for Held {
@@ -475,6 +568,7 @@ impl Ids {
         match &self.v {
             Held::Own(v) => v.len(),
             Held::Order(p) => p.len(),
+            Held::Patched(p) => p.len(),
         }
     }
 
@@ -490,12 +584,15 @@ impl Ids {
             match &self.v {
                 Held::Own(v) => v[i],
                 Held::Order(p) => p.get(i),
+                Held::Patched(p) => p.get(i),
             }
         })
     }
 
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        (0..self.len()).map(|i| self.get(i).unwrap())
+        let patched = if let Held::Patched(p) = &self.v { Some(p.iter(self.rev)) } else { None };
+        let plain = if patched.is_none() { self.len() } else { 0 };
+        patched.into_iter().flatten().chain((0..plain).map(|i| self.get(i).unwrap()))
     }
 
     pub fn to_vec(&self) -> Vec<u32> {
@@ -568,29 +665,24 @@ fn order_hits(idx: &Index, hits: &Bits, key: SortKey, desc: bool, limit: usize) 
     let later = || Ids::own(all(), desc, true);
     let v = match idx.sorts.get(key) {
         Some(order) if k > few => {
-            let upto = order.upto as usize;
-            let clean = upto == n && !order.stale.any();
+            let clean = order.upto as usize == n && !order.stale.any();
+            // Everything there is (an empty search): the order itself,
             if clean && k == order.ids.len() && k == idx.live {
-                // Everything there is (an empty search): the order itself.
                 return Ids { v: Held::Order(order.ids.clone()), rev: desc, unsorted: false };
             }
             // New and stale hits: sorted here and merged in.
-            let mut extra: Vec<u32> = order.stale.iter().filter(|&e| hits.get(e)).map(|e| e as u32).collect();
-            extra.extend((upto..n).filter(|&e| hits.get(e)).map(|e| e as u32));
+            let mut extra = order.since(n, hits);
             if extra.len() > limit {
                 return later();
             }
-            let main = if clean {
-                par_filter(&order.ids, |e| hits.get(e as usize))
-            } else {
-                par_filter(&order.ids, |e| hits.get(e as usize) && !order.stale.get(e as usize))
-            };
-            if extra.is_empty() {
-                main
-            } else {
-                sort_ids(idx, &mut extra, key);
-                merge(idx, key, &main, &extra)
+            sort_ids(idx, &mut extra, key);
+            // or that and what is different.
+            if k == idx.live {
+                let p = Patched::new(idx, key, &order.ids, order.still(hits), extra);
+                return Ids { v: Held::Patched(Arc::new(p)), rev: desc, unsorted: false };
             }
+            let main = par_filter(&order.ids, order.still(hits));
+            if extra.is_empty() { main } else { merge(idx, key, &main, &extra) }
         }
         None if k > limit && PRESORTED.contains(&key) => return later(),
         _ => {
@@ -761,15 +853,35 @@ mod tests {
         for e in (10..400).step_by(7) {
             x.set_meta(e, meta_file(1234, 4321));
         }
-        let all = Bits::ones(x.len());
-        for key in PRESORTED {
-            let mut slow: Vec<u32> = all.iter().map(|e| e as u32).collect();
-            sort_ids(&x, &mut slow, key);
-            let folded = fold(&x, key).unwrap();
-            assert_eq!(folded.ids.iter().collect::<Vec<_>>(), slow, "{key:?} folded");
-            let mut rev = slow.clone();
-            rev.reverse();
-            assert_eq!(ordered(&x, &all, key, true).to_vec(), rev, "{key:?} descending");
+        // Some are gone, too: the first and last of an order, some in a row, a new one and a changed one.
+        for gone in [0, 1, 2] {
+            if gone > 0 {
+                let by = |key: SortKey| x.sorts.get(key).unwrap().ids.clone();
+                let (name, mtime) = (by(SortKey::Name), by(SortKey::Mtime));
+                let ends = [name.get(name.len() - 1), mtime.get(0), mtime.get(mtime.len() - 1), 17, x.len() as u32 - 3];
+                let row = 500 * gone as usize..530 * gone as usize;
+                let dead: Vec<u32> = ends.into_iter().chain(row.map(|i| mtime.get(i))).filter(|&e| e != r).collect();
+                x.kill_all(&dead);
+            }
+            let all = x.alive.clone();
+            for key in PRESORTED {
+                let mut slow: Vec<u32> = all.iter().map(|e| e as u32).collect();
+                sort_ids(&x, &mut slow, key);
+                let folded = fold(&x, key).unwrap();
+                assert_eq!(folded.ids.iter().collect::<Vec<_>>(), slow, "{key:?} folded");
+                for desc in [false, true] {
+                    let ids = ordered(&x, &all, key, desc);
+                    assert!(matches!(ids.v, Held::Patched(_)), "not copied");
+                    assert_eq!(ids.to_vec(), slow, "{key:?} descending: {desc}");
+                    assert_eq!((0..=ids.len()).map_while(|row| ids.get(row)).collect::<Vec<_>>(), slow);
+                    // The same for part of it, which is copied.
+                    let mut some = all.clone();
+                    (0..x.len()).step_by(9).for_each(|e| some.clear(e));
+                    let want: Vec<u32> = slow.iter().copied().filter(|&e| some.get(e as usize)).collect();
+                    assert_eq!(ordered(&x, &some, key, desc).to_vec(), want, "{key:?} some, descending: {desc}");
+                    slow.reverse();
+                }
+            }
         }
     }
 }

@@ -59,7 +59,7 @@ fn child(folder: &str, drive: bool, db: &Path) {
     // Do searches find the names there are now (those with an accent also without it)?
     let searches = |disk: &Files| {
         [("uber", "\u{fc}ber"), ("img_", "img_"), ("*.JPG5", ".jpg5"), ("x?y*", "x y")].iter().all(|(search, part)| {
-            let q = Query { text: format!("{folder}\\ {search}"), filter: String::new(), mods: Mods::default(), sort: SortKey::Name, desc: false };
+            let q = Query { text: format!("{folder}\\ {search}"), filter: String::new(), mods: Mods::default(), sort: SortKey::Name, desc: false, refresh: false };
             let want = disk.keys().filter(|k| k.rsplit('\\').next().unwrap().to_lowercase().contains(part)).count();
             eng.search(&q).ids.len() == want
         })

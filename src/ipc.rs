@@ -243,7 +243,7 @@ fn answer(hwnd: HWND, kind: usize, data: &[u8]) -> bool {
         _ => return false,
     };
     let (key, desc, sort_used) = sort_of(sort);
-    let q = Query { text, filter: String::new(), mods: mods_of(flags), sort: key, desc };
+    let q = Query { text, filter: String::new(), mods: mods_of(flags), sort: key, desc, refresh: false };
     let r = engine.search(&q);
     let idx = engine.index.read().unwrap_or_else(|p| p.into_inner());
     // The index was replaced in between (a client asks again). A search that can't be read finds nothing: an error

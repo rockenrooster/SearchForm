@@ -9,14 +9,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
-use crate::fs::journal::{Journal, JournalError};
-use crate::fs::scan::{self, Tree};
+use crate::fs::journal::{Journal, JournalError, follow};
+use crate::fs::scan::{self, Item, Listing, Tree};
 use crate::fs::volumes::{self, DRIVE_FIXED, DRIVE_REMOVABLE, Member, Mounts};
 use crate::fs::{mft, watch};
-use crate::index::{ATTR_DIR, Index, Meta, NONE, Root, Source, eq_fold, secs, sort, store, wtf8_lossy};
+use crate::index::{ATTR_DIR, ATTR_REPARSE, Index, Meta, NONE, Root, Source, eq_fold, secs, sort, store, wtf8_lossy};
 use crate::search::{Mods, Text, eval, parse};
 use crate::win;
 
@@ -124,6 +124,8 @@ pub struct Query {
     pub mods: Mods,
     pub sort: sort::SortKey,
     pub desc: bool,
+    /// The window searches again by itself, because the index changed: that isn't someone searching (see [`Care`]).
+    pub refresh: bool,
 }
 
 #[derive(Default)]
@@ -191,14 +193,99 @@ enum Job {
     Rescan { root: String, missed: Option<Instant> },
     Forget(Vec<String>),
     Reconfigure(Options),
+    /// Someone searches, after a while without: what waits is looked at now.
+    Searched,
     Save,
     Quit,
 }
 
+/// Who would notice a change now: how soon it has to be in the index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Care {
+    /// Someone searched in the last minute.
+    Searching,
+    /// The window shows results, and refreshes them by itself.
+    Showing,
+    Nobody,
+}
+
+impl Care {
+    /// With the last search, and the last refresh of the window, this long ago.
+    fn of(searched: Option<Duration>, refreshed: Option<Duration>) -> Care {
+        let lately = |t: Option<Duration>| t.is_some_and(|t| t <= Duration::from_secs(60));
+        if lately(searched) {
+            Care::Searching
+        } else if lately(refreshed) {
+            Care::Showing
+        } else {
+            Care::Nobody
+        }
+    }
+
+    /// Changed folders are looked at after a quiet moment this long, or this long after the first change while more keep
+    /// coming: a folder that keeps changing is then listed once, not ten times.
+    fn batch(self) -> (Duration, Duration) {
+        let (quiet, most) = match self {
+            Care::Searching => (200, 1000),
+            Care::Showing => (1000, 3000),
+            Care::Nobody => (2000, 10_000),
+        };
+        (Duration::from_millis(quiet), Duration::from_millis(most))
+    }
+
+    /// How often the change journals are looked at.
+    fn poll(self) -> Duration {
+        Duration::from_millis(if self == Care::Searching { 250 } else { 1000 })
+    }
+}
+
+/// When each order was last searched with.
+#[derive(Default)]
+struct Used {
+    /// By someone.
+    searched: HashMap<sort::SortKey, Instant>,
+    /// By the window itself (see [`Query::refresh`]).
+    refreshed: HashMap<sort::SortKey, Instant>,
+}
+
+impl Used {
+    fn care(&self) -> Care {
+        let last = |of: &HashMap<sort::SortKey, Instant>| of.values().max().map(Instant::elapsed);
+        Care::of(last(&self.searched), last(&self.refreshed))
+    }
+}
+
+/// What watchers wait at between two looks. It rings when they shouldn't wait any longer: someone searches, one is to end,
+/// SearchForm closes.
+#[derive(Default)]
+struct Bell {
+    rung: Mutex<u64>,
+    wake: Condvar,
+}
+
+impl Bell {
+    fn ring(&self) {
+        *self.rung.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        self.wake.notify_all();
+    }
+
+    /// How often it has rung. (Asked for before looking whether there is something to do: a ring since then counts.)
+    fn heard(&self) -> u64 {
+        *self.rung.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Waits this long, or until it rings after it was `heard` this often.
+    fn wait(&self, d: Duration, heard: u64) {
+        let rung = self.rung.lock().unwrap_or_else(|p| p.into_inner());
+        drop(self.wake.wait_timeout_while(rung, d, |n| *n == heard));
+    }
+}
+
 pub struct Engine {
     pub index: RwLock<Index>,
-    /// When each sort key was last searched with (the updater keeps those orders folded).
-    used: Mutex<HashMap<sort::SortKey, Instant>>,
+    /// What was searched with (the updater keeps those orders folded).
+    used: Mutex<Used>,
+    bell: Bell,
     status: Mutex<Status>,
     progress: Mutex<HashMap<String, Arc<AtomicU64>>>,
     jobs: Mutex<Sender<Job>>,
@@ -232,7 +319,8 @@ impl Engine {
         let (tx, rx) = channel();
         let eng = Arc::new(Engine {
             index: RwLock::new(Index::new()),
-            used: Mutex::new(HashMap::new()),
+            used: Mutex::default(),
+            bell: Bell::default(),
             status: Mutex::new(Status::default()),
             progress: Mutex::new(HashMap::new()),
             jobs: Mutex::new(tx),
@@ -259,6 +347,7 @@ impl Engine {
     /// Saves and stops (waits for the updater). A drive being read stops at once; the next start reads it.
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.bell.ring();
         self.send(Job::Quit);
         if let Some(h) = self.updater.lock().unwrap_or_else(|p| p.into_inner()).take() {
             let _ = h.join();
@@ -292,6 +381,10 @@ impl Engine {
         s
     }
 
+    fn care(&self) -> Care {
+        self.used.lock().unwrap_or_else(|p| p.into_inner()).care()
+    }
+
     fn set_status(&self, f: impl FnOnce(&mut Status)) {
         f(&mut self.status.lock().unwrap_or_else(|p| p.into_inner()));
         (self.notify)();
@@ -299,20 +392,34 @@ impl Engine {
 
     pub fn search(&self, q: &Query) -> Results {
         let t = Instant::now();
-        self.used.lock().unwrap_or_else(|p| p.into_inner()).insert(q.sort, t);
+        let before = {
+            let mut used = self.used.lock().unwrap_or_else(|p| p.into_inner());
+            let before = used.care();
+            if q.refresh { &mut used.refreshed } else { &mut used.searched }.insert(q.sort, t);
+            before
+        };
+        if before != Care::Searching && !q.refresh {
+            // Whatever has changed meanwhile comes in now.
+            self.bell.ring();
+            self.send(Job::Searched);
+        }
         let node = match (parse(&q.text, q.mods), parse(&q.filter, Mods::default())) {
             (Ok(n), Ok(f)) => crate::search::Node::and(vec![f, n]),
             (Err(e), _) | (_, Err(e)) => return Results { error: Some(e), took: t.elapsed(), ..Default::default() },
         };
-        let idx = self.index.read().unwrap_or_else(|p| p.into_inner());
-        let mut r = Results { epoch: idx.epoch, changes: idx.changes, ..Default::default() };
-        match eval::run(&idx, &node) {
-            Ok(hits) => {
-                r.ids = sort::ordered_for_search(&idx, &hits, q.sort, q.desc);
-                node.highlights(&mut r.highlights);
+        let find = || {
+            let idx = self.read();
+            let mut r = Results { epoch: idx.epoch, changes: idx.changes, ..Default::default() };
+            match eval::run(&idx, &node) {
+                Ok(hits) => {
+                    r.ids = sort::ordered_for_search(&idx, &hits, q.sort, q.desc);
+                    node.highlights(&mut r.highlights);
+                }
+                Err(e) => r.error = Some(e),
             }
-            Err(e) => r.error = Some(e),
-        }
+            r
+        };
+        let mut r = if q.refresh { win::refresh_pool().install(find) } else { find() };
         r.took = t.elapsed();
         if std::env::var_os("SEARCHFORM_TRACE_MEM").is_some() {
             win::log(&format!("search {:?}: {} results in {:.1?}; {} MB", q.text, r.ids.len(), r.took, win::private_mb()));
@@ -541,7 +648,12 @@ fn watch_journal(eng: Arc<Engine>, root: String, (volume, prefix): (String, Stri
         };
         shows.then(|| format!("{root}{}", String::from_utf8_lossy(&p.as_bytes()[prefix.len()..])))
     };
-    while !over() {
+    let shown = |paths: Vec<String>| paths.iter().filter_map(|p| under(p)).collect::<Vec<_>>();
+    loop {
+        let heard = eng.bell.heard();
+        if over() {
+            return;
+        }
         let mut j = match Journal::open(&volume) {
             Ok(j) => j,
             Err(JournalError::NotActive) => {
@@ -551,7 +663,7 @@ fn watch_journal(eng: Arc<Engine>, root: String, (volume, prefix): (String, Stri
             Err(e) => {
                 win::log(&format!("{root} can't open the journal of {volume}: {e:?}"));
                 missed |= start.is_none(); // (nothing says what happened until it can be opened)
-                sleep_unless(&over, Duration::from_secs(30));
+                eng.bell.wait(Duration::from_secs(30), heard);
                 continue;
             }
         };
@@ -566,28 +678,19 @@ fn watch_journal(eng: Arc<Engine>, root: String, (volume, prefix): (String, Stri
             eng.send(Job::Rescan { root: root.clone(), missed: Some(Instant::now()) });
         }
         loop {
+            let heard = eng.bell.heard();
             if over() {
                 return;
             }
-            match j.read(id, usn) {
-                Ok(b) => {
-                    if b.next_usn == usn {
-                        // Not kept open between looks: an open handle keeps Windows from ejecting a USB disk.
-                        j.release();
-                        sleep_unless(&over, Duration::from_millis(250));
-                        continue;
-                    }
-                    let mut paths = |ids: &[u64]| ids.iter().filter_map(|&f| j.folder_path(f)).filter_map(|p| under(&p)).collect::<Vec<_>>();
-                    let (folders, fresh) = (paths(&b.dirty_folders), paths(&b.fresh));
-                    if !j.there() {
-                        // The drive went away meanwhile: folders that weren't found needn't be gone.
-                        start = Some((id, usn));
-                        sleep_unless(&over, Duration::from_secs(5));
-                        break;
-                    }
-                    let read = Span { volume: volume.clone(), journal: id, from: usn, to: b.next_usn };
-                    usn = b.next_usn;
-                    eng.send(Job::Dirty { root: root.clone(), folders, fresh, read: Some(read) });
+            let looked = follow(&mut j, &mut usn, Duration::from_millis(250), &over, &mut |folders, fresh, read| {
+                let read = read.map(|(from, to)| Span { volume: volume.clone(), journal: id, from, to });
+                eng.send(Job::Dirty { root: root.clone(), folders: shown(folders), fresh: shown(fresh), read });
+            });
+            match looked {
+                Ok(()) => {
+                    // Not kept open between looks: an open handle keeps Windows from ejecting a USB disk.
+                    j.release();
+                    eng.bell.wait(eng.care().poll(), heard);
                 }
                 Err(JournalError::Lost) => {
                     missed = true;
@@ -597,7 +700,7 @@ fn watch_journal(eng: Arc<Engine>, root: String, (volume, prefix): (String, Stri
                     // A drive that went away: when it is back, its journal goes on from here.
                     win::log(&format!("{root} journal read failed: {e:?}"));
                     start = Some((id, usn));
-                    sleep_unless(&over, Duration::from_secs(5));
+                    eng.bell.wait(Duration::from_secs(5), heard);
                     break;
                 }
             }
@@ -612,7 +715,11 @@ fn watch_tree(eng: Arc<Engine>, root: String, ended: Arc<AtomicBool>, gap: bool)
     // Watching stopped for a while (an offline share, no access): what changed meanwhile isn't known.
     let gap = std::cell::Cell::new(gap);
     let missed = || eng.send(Job::Rescan { root: root.clone(), missed: Some(Instant::now()) });
-    while !over() {
+    loop {
+        let heard = eng.bell.heard();
+        if over() {
+            return;
+        }
         let ok = watch::watch(&root, &over, &|c| match c {
             watch::Change::Started if gap.take() => missed(),
             watch::Change::Started => {}
@@ -621,15 +728,8 @@ fn watch_tree(eng: Arc<Engine>, root: String, ended: Arc<AtomicBool>, gap: bool)
         });
         if !ok {
             gap.set(true);
-            sleep_unless(&over, Duration::from_secs(30));
+            eng.bell.wait(Duration::from_secs(30), heard);
         }
-    }
-}
-
-fn sleep_unless(over: &dyn Fn() -> bool, d: Duration) {
-    let until = Instant::now() + d;
-    while Instant::now() < until && !over() {
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -639,13 +739,115 @@ fn meta_differs(old: &Meta, new: &Meta) -> bool {
     secs(old.mtime) != secs(new.mtime) || old.attr != new.attr || secs(old.ctime) != secs(new.ctime) || (!dir && old.size != new.size)
 }
 
+/// What a listing of a folder says is different from what the index has in it.
+#[derive(Debug, Default, PartialEq)]
+struct Different {
+    /// Entries that are gone.
+    gone: Vec<u32>,
+    changed: Vec<(u32, Meta)>,
+    /// Items (their places in the listing) that are new.
+    new: Vec<usize>,
+}
+
+/// Compares folder `folder` of the index with a listing of it, but for the items to `skip`, which aren't shown there. `other`:
+/// is a folder another one than that of its name in the index?
+fn compare(idx: &Index, folder: u32, l: &Listing, skip: impl Fn(&Item) -> bool, other: impl Fn(&Item) -> bool) -> Different {
+    let mut done: Vec<bool> = l.items.iter().map(skip).collect();
+    let mut by_name: Option<HashMap<&[u8], usize>> = None;
+    let (mut d, mut next) = (Different::default(), 0);
+    for e in idx.children(folder) {
+        let name = idx.name(e);
+        // Both are in much the same order: mostly it is the next one.
+        let at = match l.items.get(next).filter(|it| l.name(it) == name) {
+            Some(_) => Some(next),
+            None => by_name.get_or_insert_with(|| l.items.iter().enumerate().map(|(i, it)| (l.name(it), i)).collect()).get(name).copied(),
+        };
+        // (Done already: two entries of one name. A file replaced while the MFT was read was seen both times.)
+        let Some(i) = at.filter(|&i| !done[i]) else {
+            d.gone.push(e);
+            continue;
+        };
+        next = i + 1;
+        let it = &l.items[i];
+        let dir = it.meta.attr & ATTR_DIR != 0;
+        if idx.is_dir(e) != dir || (dir && other(it)) {
+            d.gone.push(e); // the item is new
+            continue;
+        }
+        done[i] = true;
+        if meta_differs(&idx.meta(e), &it.meta) {
+            d.changed.push((e, it.meta));
+        }
+    }
+    d.new = (0..done.len()).filter(|&i| !done[i]).collect();
+    d
+}
+
 /// A new item of a listed folder: its name and details, what is in it (a folder's tree), or that tree built apart.
 type Added = (Vec<u8>, Meta, Option<Tree>, Option<Index>);
 
 /// Is `path` one of these (lowercase) folders, or in one?
 fn covered(path: &str, folders: &HashSet<String>) -> bool {
+    if folders.is_empty() {
+        return false;
+    }
     let p = path.trim_end_matches('\\').to_lowercase();
-    !folders.is_empty() && (folders.contains(&p) || p.match_indices('\\').any(|(i, _)| folders.contains(&p[..i])))
+    folders.contains(&p) || p.match_indices('\\').any(|(i, _)| folders.contains(&p[..i]))
+}
+
+/// The folders found in the index while a batch of changes is looked at: hundreds of changed folders can be in one that
+/// holds ten thousand, and finding each means walking through that. (Ids stay the same until the index is laid out anew,
+/// which isn't done meanwhile; a dead one doesn't count.)
+#[derive(Default)]
+struct Found {
+    /// By path, as they were asked for.
+    folders: HashMap<String, u32>,
+    /// The folders in one that was looked into before, by name; None the first time.
+    inside: HashMap<u32, Option<HashMap<Vec<u8>, u32>>>,
+}
+
+impl Found {
+    /// The folder at `path`, or the nearest above it that the index has, and how much of `path` that is.
+    fn nearest(&mut self, idx: &Index, path: &str) -> Option<(u32, usize)> {
+        // Up to one that is known, a root at the latest; then down again.
+        let mut known = path;
+        let mut e = loop {
+            if let Some(&e) = self.folders.get(known).filter(|&&e| idx.is_alive(e)) {
+                break e;
+            }
+            if let Some(r) = idx.roots.iter().find(|r| r.path.eq_ignore_ascii_case(known) && idx.is_alive(r.entry)) {
+                break r.entry;
+            }
+            known = &known[..known.rfind('\\')?];
+        };
+        let mut at = known.len();
+        while at < path.len() {
+            let end = path[at + 1..].find('\\').map_or(path.len(), |i| at + 1 + i);
+            let Some(c) = self.child(idx, e, &path.as_bytes()[at + 1..end]).filter(|&c| idx.is_dir(c)) else { break };
+            (e, at) = (c, end);
+            if end < 1024 {
+                self.folders.insert(path[..end].to_string(), e); // (not each of the thousands in an absurdly deep one)
+            }
+        }
+        Some((e, at))
+    }
+
+    fn child(&mut self, idx: &Index, folder: u32, name: &[u8]) -> Option<u32> {
+        use std::collections::hash_map::Entry;
+        let inside = match self.inside.entry(folder) {
+            Entry::Vacant(first) => {
+                first.insert(None);
+                return idx.find_child(folder, name);
+            }
+            Entry::Occupied(again) => again.into_mut().get_or_insert_with(|| {
+                let mut folders = HashMap::new();
+                idx.children(folder).filter(|&c| idx.is_dir(c)).for_each(|c| _ = folders.entry(idx.name(c).to_vec()).or_insert(c));
+                folders
+            }),
+        };
+        // (Not among them: added since, or in another case.)
+        inside.get(name).copied().filter(|&c| idx.is_alive(c)).or_else(|| idx.find_child(folder, name))
+    }
 }
 
 /// How looking at a changed folder again went.
@@ -657,136 +859,128 @@ enum Looked {
     Away(String),
 }
 
-/// Lists one folder again and brings the index in line with it. New subfolders are read whole, and so is one that took
-/// the name of another (`fresh`: lowercase paths of folders renamed into their name since); those are added to
-/// `walked`.
-fn rescan_folder(eng: &Engine, path: &str, exclude: &[String], fresh: &HashSet<String>, walked: &mut HashSet<String>) -> Looked {
-    // The nearest folder the index has, at or above `path`, and its root.
-    let found = {
-        let idx = eng.read();
-        let mut p = path.trim_end_matches('\\');
-        loop {
-            if let Some(e) = idx.lookup(p).filter(|&e| idx.is_dir(e)) {
-                break idx.root_of(e).cloned().map(|r| (e, p.to_string(), r));
-            }
-            match p.rfind('\\') {
-                Some(i) => p = &p[..i],
-                None => break None,
-            }
-        }
-    };
-    let Some((folder, fpath, root)) = found else { return Looked::Done };
-    let there = || there(&root.path, root.sources.first().filter(|_| !root.pool).map(|s| s.volume.as_str()));
-    let mut buf = Vec::new();
-    let listing = match scan::list_dir(fpath.as_bytes(), &mut buf) {
-        Ok(l) => l,
-        Err(e) => {
-            if !there() {
-                return Looked::Away(root.path);
-            }
-            // Gone (its parent's change will also arrive). Anything else (access) leaves the index alone.
-            if matches!(e.raw_os_error(), Some(2 | 3)) && folder != root.entry {
-                eng.write().kill(folder);
-            }
-            return Looked::Done;
-        }
-    };
-    let existing: Vec<(Vec<u8>, u32, Meta)> = {
-        let idx = eng.read();
-        idx.children(folder).map(|c| (idx.name(c).to_vec(), c, idx.meta(c))).collect()
-    };
-    let mut by_name: HashMap<&[u8], (u32, Meta)> = HashMap::with_capacity(existing.len());
-    let mut kills = Vec::new();
-    for (n, c, m) in &existing {
-        // (Two of one name: a file replaced while the MFT was read was seen both times.)
-        if let Some((twin, _)) = by_name.insert(n, (*c, *m)) {
-            kills.push(twin);
-        }
-    }
-    // On a drive's own root, the pool parts show through their pool. (One in the index from before goes, as it is
-    // left in `by_name`.)
-    let pool_parts_hidden = folder == root.entry && !root.pool && root.path.len() == 2;
-    let mut updates = Vec::new();
-    let mut adds: Vec<(Vec<u8>, Meta, Option<Tree>)> = Vec::new();
-    for it in &listing.items {
-        let name = listing.name(it);
-        let dir = it.meta.attr & ATTR_DIR != 0;
-        if pool_parts_hidden && dir && scan::is_pool_part(name) {
-            continue;
-        }
-        let mut child = fpath.as_bytes().to_vec();
-        child.push(b'\\');
-        child.extend_from_slice(name);
-        if let Some((id, old)) = by_name.remove(name) {
-            let replaced = dir && !fresh.is_empty() && fresh.contains(&wtf8_lossy(&child).to_lowercase());
-            if (old.attr & ATTR_DIR != 0) == dir && !replaced {
-                if meta_differs(&old, &it.meta) {
-                    updates.push((id, it.meta));
+/// One batch of changed folders being looked at.
+struct Batch<'a> {
+    eng: &'a Engine,
+    exclude: &'a [String],
+    /// Lowercase paths of folders renamed into their name since.
+    fresh: &'a HashSet<String>,
+    /// Lowercase paths of folders that were read whole, being new: all that changed in them before is in the index.
+    walked: HashSet<String>,
+    found: Found,
+    buf: Vec<u64>,
+}
+
+impl Batch<'_> {
+    /// Lists one folder again and brings the index in line with it. New subfolders are read whole, and so is one that took
+    /// the name of another.
+    fn look(&mut self, path: &str) -> Looked {
+        let (eng, exclude, fresh) = (self.eng, self.exclude, self.fresh);
+        // The nearest folder the index has, at or above `path`, and its root.
+        let path = path.trim_end_matches('\\');
+        let (folder, fpath, root) = {
+            let idx = eng.read();
+            let Some((folder, len)) = self.found.nearest(&idx, path) else { return Looked::Done };
+            let Some(root) = idx.root_of(folder) else { return Looked::Done };
+            (folder, &path[..len], (root.entry, root.path.clone(), root.pool, root.sources.first().filter(|_| !root.pool).map(|s| s.volume.clone())))
+        };
+        let (top, root, pool, volume) = root;
+        let there = || there(&root, volume.as_deref());
+        let (listing, own) = match scan::list_folder(fpath.as_bytes(), &mut self.buf) {
+            Ok(l) => l,
+            Err(e) => {
+                if !there() {
+                    return Looked::Away(root);
                 }
+                // Gone (its parent's change will also arrive). Anything else (access) leaves the index alone.
+                if matches!(e.raw_os_error(), Some(2 | 3)) && folder != top {
+                    eng.write().kill(folder);
+                }
+                return Looked::Done;
+            }
+        };
+        let child = |it: &Item| {
+            let mut p = Vec::with_capacity(fpath.len() + 1 + it.name_len as usize);
+            p.extend_from_slice(fpath.as_bytes());
+            p.push(b'\\');
+            p.extend_from_slice(listing.name(it));
+            p
+        };
+        // On a drive's own root, the pool parts show through their pool.
+        let hidden = folder == top && !pool && is_letter(&root);
+        let hidden = |it: &Item| hidden && it.meta.attr & ATTR_DIR != 0 && scan::is_pool_part(listing.name(it));
+        let link = |attr: u32| attr & ATTR_REPARSE != 0;
+        // (Not said by the service; and an open link or cloud folder says it of what it stands for.)
+        let own = own.filter(|m| !link(m.attr) && !link(eng.read().attr(folder))).or_else(|| scan::stat(fpath.as_bytes()));
+        let (d, own) = {
+            let idx = eng.read();
+            let d = compare(&idx, folder, &listing, hidden, |it| !fresh.is_empty() && fresh.contains(&wtf8_lossy(&child(it)).to_lowercase()));
+            (d, own.filter(|m| meta_differs(&idx.meta(folder), m)))
+        };
+        let mut adds: Vec<(Vec<u8>, Meta, Option<Tree>)> = Vec::new();
+        for it in d.new.iter().map(|&i| &listing.items[i]) {
+            let child = child(it);
+            if it.meta.attr & ATTR_DIR != 0 && is_excluded(exclude, &child) {
                 continue;
             }
-            kills.push(id);
+            let tree = scan::descend(it).then(|| {
+                self.walked.insert(wtf8_lossy(&child).to_lowercase());
+                let skip = |p: &[u8]| is_excluded(exclude, p);
+                scan::walk(&child, 2, &eng.stop, &AtomicU64::new(0), &skip)
+            });
+            adds.push((listing.name(it).to_vec(), it.meta, tree));
         }
-        if dir && is_excluded(exclude, &child) {
-            continue;
+        // A tree read in part must not go in as a whole one.
+        if eng.stop.load(Ordering::Relaxed) {
+            return Looked::Stopped;
         }
-        let tree = scan::descend(it).then(|| {
-            walked.insert(wtf8_lossy(&child).to_lowercase());
-            let skip = |p: &[u8]| is_excluded(exclude, p);
-            scan::walk(&child, 2, &eng.stop, &AtomicU64::new(0), &skip)
-        });
-        adds.push((name.to_vec(), it.meta, tree));
+        if adds.iter().any(|a| a.2.as_ref().is_some_and(|t| t.cut)) && !there() {
+            return Looked::Away(root);
+        }
+        if d.gone.is_empty() && d.changed.is_empty() && adds.is_empty() && own.is_none() {
+            return Looked::Done;
+        }
+        self.bring_in(folder, d, adds, own);
+        Looked::Done
     }
-    kills.extend(by_name.values().map(|(id, _)| *id));
-    let own = scan::stat(fpath.as_bytes());
-    // A tree read in part must not go in as a whole one.
-    if eng.stop.load(Ordering::Relaxed) {
-        return Looked::Stopped;
-    }
-    if adds.iter().any(|a| a.2.as_ref().is_some_and(|t| t.cut)) && !there() {
-        return Looked::Away(root.path);
-    }
-    if kills.is_empty() && updates.is_empty() && adds.is_empty() && own.is_none() {
-        return Looked::Done;
-    }
-    // Big new trees are built apart, so that searches wait for one copy of each, not for every entry.
-    let adds: Vec<Added> = adds
-        .into_iter()
-        .map(|(name, meta, tree)| match tree {
-            Some(t) if t.entries > 20_000 => {
-                let mut part = Index::new();
-                let top = part.push_raw(NONE, &name, meta);
-                part.roots.push(Root { entry: top, ..Default::default() });
-                scan::add_tree(&mut part, top, &t);
-                (name, meta, None, Some(part))
+
+    /// Puts what is different in a folder in the index.
+    fn bring_in(&self, folder: u32, d: Different, adds: Vec<(Vec<u8>, Meta, Option<Tree>)>, own: Option<Meta>) {
+        // Big new trees are built apart, so that searches wait for one copy of each, not for every entry.
+        let adds: Vec<Added> = adds
+            .into_iter()
+            .map(|(name, meta, tree)| match tree {
+                Some(t) if t.entries > 20_000 => {
+                    let mut part = Index::new();
+                    let top = part.push_raw(NONE, &name, meta);
+                    part.roots.push(Root { entry: top, ..Default::default() });
+                    scan::add_tree(&mut part, top, &t);
+                    (name, meta, None, Some(part))
+                }
+                tree => (name, meta, tree, None),
+            })
+            .collect();
+        let mut idx = self.eng.write();
+        if !d.gone.is_empty() {
+            idx.kill_all(&d.gone);
+        }
+        for (id, m) in d.changed {
+            idx.set_meta(id, m);
+        }
+        for (name, meta, tree, part) in adds {
+            if let Some(part) = part {
+                idx.graft(folder, part);
+                continue;
             }
-            tree => (name, meta, tree, None),
-        })
-        .collect();
-    let mut idx = eng.write();
-    if !idx.is_alive(folder) {
-        return Looked::Done;
-    }
-    idx.kill_all(&kills);
-    for (id, m) in updates {
-        idx.set_meta(id, m);
-    }
-    for (name, meta, tree, part) in adds {
-        if let Some(part) = part {
-            idx.graft(folder, part);
-            continue;
+            let c = idx.push(folder, &name, meta);
+            if let Some(t) = tree {
+                scan::add_tree(&mut idx, c, &t);
+            }
         }
-        let c = idx.push(folder, &name, meta);
-        if let Some(t) = tree {
-            scan::add_tree(&mut idx, c, &t);
-        }
-    }
-    if let Some(m) = own {
-        if meta_differs(&idx.meta(folder), &m) {
+        if let Some(m) = own {
             idx.set_meta(folder, m);
         }
     }
-    Looked::Done
 }
 
 /// The orders that are saved, and carried over by a compaction, if they are current. (The other two come with the
@@ -800,8 +994,9 @@ fn maintain_orders(eng: &Engine, force: &[sort::SortKey], stale_for_long: bool) 
     // (key, wanted now: someone searched with it in the last ten seconds)
     let keys: Vec<(sort::SortKey, bool)> = {
         let used = eng.used.lock().unwrap_or_else(|p| p.into_inner());
-        let ago = |k| if force.contains(k) { Some(Duration::ZERO) } else { used.get(k).map(Instant::elapsed) };
-        sort::PRESORTED.iter().filter_map(|k| Some((*k, ago(k).filter(|t| t.as_secs() < 600)?.as_secs() < 10))).collect()
+        let lately = |of: &HashMap<sort::SortKey, Instant>, k, secs| of.get(k).is_some_and(|t| t.elapsed().as_secs() < secs);
+        let wanted = |k| force.contains(k) || lately(&used.searched, k, 600) || lately(&used.refreshed, k, 600);
+        sort::PRESORTED.iter().filter(|k| wanted(k)).map(|k| (*k, force.contains(k) || lately(&used.searched, k, 10))).collect()
     };
     let t = Instant::now();
     let done: Vec<(sort::SortKey, sort::Order)> = win::background_pool().install(|| {
@@ -1062,6 +1257,7 @@ impl Updater {
             ended.fetch_or(end, Ordering::Relaxed);
             !end
         });
+        self.eng.bell.ring();
     }
 
     /// Follows the journals of a root that aren't yet, from `from` (or from now).
@@ -1367,16 +1563,15 @@ impl Updater {
         if std::env::var_os("SEARCHFORM_TRACE_MEM").is_some() {
             win::log(&format!("rescanning {} folders; {} MB", w.folders.len(), win::private_mb()));
         }
-        // Parents sort before their children, so a new folder is read whole once, by its parent's listing: what else
-        // changed in it before now is in the index with that.
-        let mut walked = HashSet::new();
+        // Parents sort before their children, so a new folder is read whole once, by its parent's listing.
+        let mut batch = Batch { eng: &self.eng, exclude: &self.opts.exclude, fresh: &w.fresh, walked: HashSet::new(), found: Found::default(), buf: Vec::new() };
         // Roots whose drive went away meanwhile.
         let mut away: BTreeSet<String> = BTreeSet::new();
         for f in &w.folders {
-            if is_excluded(&self.opts.exclude, f.as_bytes()) || covered(f, &walked) || away.iter().any(|root| is_under(f.as_bytes(), root.as_bytes())) {
+            if is_excluded(&self.opts.exclude, f.as_bytes()) || covered(f, &batch.walked) || away.iter().any(|root| is_under(f.as_bytes(), root.as_bytes())) {
                 continue;
             }
-            match rescan_folder(&self.eng, f, &self.opts.exclude, &w.fresh, &mut walked) {
+            match batch.look(f) {
                 Looked::Done => {}
                 Looked::Stopped => return, // the journal positions stay, so the next start looks at these folders again
                 Looked::Away(root) => _ = away.insert(root),
@@ -1390,14 +1585,15 @@ impl Updater {
             }
         }
         // The index is now current up to these places in the journals.
-        let mut idx = self.eng.write();
         let (left, read): (Vec<_>, Vec<_>) = w.read.into_iter().partition(|(root, _)| away.contains(root));
-        for (root, read) in read {
-            if let Some(r) = idx.roots.iter_mut().find(|r| r.path.eq_ignore_ascii_case(&root)) {
-                r.sources.iter_mut().for_each(|s| read.advance(s));
+        if !read.is_empty() {
+            let mut idx = self.eng.write();
+            for (root, read) in read {
+                if let Some(r) = idx.roots.iter_mut().find(|r| r.path.eq_ignore_ascii_case(&root)) {
+                    r.sources.iter_mut().for_each(|s| read.advance(s));
+                }
             }
         }
-        drop(idx);
         // What a drive that went away has changed is looked at once it is back. (Not for one that has left altogether: its
         // journal is read again then. Without a journal, its watcher has it read whole.)
         for (root, read) in left.into_iter().filter(|(root, _)| self.seen.contains_key(root)) {
@@ -1444,9 +1640,17 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, opts: Options) {
     let mut last_fold = Instant::now();
     let mut last_look = Instant::now();
     let mut next_tidy = Instant::now() + Duration::from_secs(60);
+    // Someone searches: what waits is looked at now.
+    let mut now = false;
     loop {
         let stopping = eng.stop.load(Ordering::Relaxed);
-        match rx.recv_timeout(Duration::from_millis(100)) {
+        // Until the changes that wait are due; a second at most, for everything else that is done here in time.
+        let mut wait = Duration::from_secs(1);
+        if let Some(first) = u.first_waiting {
+            let (quiet, most) = eng.care().batch();
+            wait = wait.min(quiet.saturating_sub(u.last_event.elapsed())).min(most.saturating_sub(first.elapsed()));
+        }
+        match rx.recv_timeout(wait) {
             Ok(Job::Dirty { root, folders, fresh, read }) => u.on_dirty(root, folders, fresh, read),
             Ok(Job::Indexed { plan, tree, sources, method, partial }) if !stopping => {
                 let root = plan.path.clone();
@@ -1469,6 +1673,7 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, opts: Options) {
                     saved.save(&eng); // (at once: they must not be back after a crash)
                 }
             }
+            Ok(Job::Searched) => now = true,
             Ok(Job::Save) => saved.save(&eng),
             // Changes still waiting are in the journals after the saved positions: the next start reads them.
             Ok(Job::Quit) | Err(RecvTimeoutError::Disconnected) => {
@@ -1484,16 +1689,19 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, opts: Options) {
         if stopping {
             continue; // Quit is on its way
         }
-        // Changed folders: after a quiet moment, or every second while changes keep coming. When nobody has
-        // searched for a minute, every five seconds: a folder that keeps changing is then listed once, not ten times.
-        let idle = eng.used.lock().unwrap_or_else(|p| p.into_inner()).values().all(|t| t.elapsed() > Duration::from_secs(60));
-        let (quiet, most) = if idle { (Duration::from_secs(2), Duration::from_secs(5)) } else { (Duration::from_millis(200), Duration::from_secs(1)) };
-        if u.first_waiting.is_some_and(|first| u.last_event.elapsed() > quiet || first.elapsed() > most) {
+        let care = eng.care();
+        let (quiet, most) = care.batch();
+        if u.first_waiting.is_some_and(|first| now || u.last_event.elapsed() >= quiet || first.elapsed() >= most) {
+            let before = eng.read().changes;
             u.apply_waiting();
-            (eng.notify)();
+            if eng.read().changes != before {
+                (eng.notify)();
+            }
         }
-        // Orders in use: folded when many changes wait, or every 30 seconds; looked at every two seconds.
-        if last_orders.elapsed() > Duration::from_secs(2) {
+        now = false;
+        // Orders in use: folded when many changes wait, or every 30 seconds; looked at every two seconds. (Not while nobody
+        // looks: the first search after that sorts the changes in.)
+        if care != Care::Nobody && last_orders.elapsed() > Duration::from_secs(2) {
             let long = last_fold.elapsed() > Duration::from_secs(30);
             maintain_orders(&eng, &[], long);
             if long {
@@ -1547,7 +1755,7 @@ mod tests {
         std::fs::write(dir.join("sub").join("alpha.txt"), b"a").unwrap();
         let db = dir.with_extension("db");
         let opts = Options { skip: ('A'..='Z').map(|c| format!("{c}:")).collect(), folders: vec![dir.to_string_lossy().into_owned()], ..Default::default() };
-        let q = |text: &str| Query { text: text.into(), filter: String::new(), mods: Mods::default(), sort: sort::SortKey::Name, desc: false };
+        let q = |text: &str| Query { text: text.into(), filter: String::new(), mods: Mods::default(), sort: sort::SortKey::Name, desc: false, refresh: false };
         // (The engine's threads run at the lowest disk priority: a busy PC can keep them waiting.)
         let wait = |eng: &Engine, text: &str, n: usize| {
             for _ in 0..600 {
@@ -1604,7 +1812,7 @@ mod tests {
             ..Default::default()
         };
         let paths = |eng: &Engine, text: &str| {
-            let r = eng.search(&Query { text: text.into(), filter: String::new(), mods: Mods::default(), sort: sort::SortKey::Path, desc: false });
+            let r = eng.search(&Query { text: text.into(), filter: String::new(), mods: Mods::default(), sort: sort::SortKey::Path, desc: false, refresh: false });
             let idx = eng.read();
             r.ids.iter().map(|e| idx.path(e)).collect::<Vec<_>>()
         };
@@ -1709,6 +1917,167 @@ mod tests {
         assert!(!up_to_date(both.as_ref(), &pool(&[a, b]), true, |v| if v == "b" { Now::Active { id: 8, first: 0, next: 900 } } else { journal(v) }), "one journal lost");
         let quiet = |v: &str| if v == "c" { Now::Off } else { journal(v) };
         assert!(!up_to_date(both.as_ref(), &pool(&[a, b, c]), true, quiet) && up_to_date(both.as_ref(), &pool(&[a, b, c]), false, quiet), "one without a journal");
+    }
+
+    #[test]
+    fn who_cares() {
+        let ago = |s| Some(Duration::from_secs(s));
+        for (searched, refreshed, care) in [
+            (None, None, Care::Nobody),
+            (ago(1), None, Care::Searching),
+            (ago(59), ago(1), Care::Searching),
+            (ago(61), ago(1), Care::Showing),
+            (None, ago(59), Care::Showing),
+            (ago(61), ago(61), Care::Nobody),
+        ] {
+            assert_eq!(Care::of(searched, refreshed), care, "{searched:?} {refreshed:?}");
+        }
+        let ms = |(a, b): (Duration, Duration)| (a.as_millis(), b.as_millis());
+        assert_eq!([Care::Searching, Care::Showing, Care::Nobody].map(|c| (ms(c.batch()), c.poll().as_millis())), [((200, 1000), 250), ((1000, 3000), 1000), ((2000, 10_000), 1000)]);
+        // The window's own searches aren't someone's. Someone's first one has what waits looked at, and wakes who waits.
+        let (eng, rx) = Engine::new(std::env::temp_dir().join("sf-engine-none.db"), Box::new(|| {}));
+        let search = |refresh| eng.search(&Query { text: String::new(), filter: String::new(), mods: Mods::default(), sort: sort::SortKey::Name, desc: false, refresh });
+        let heard = eng.bell.heard();
+        search(true);
+        assert_eq!((eng.care(), eng.bell.heard(), rx.try_iter().count()), (Care::Showing, heard, 0));
+        let waiting = {
+            let eng = eng.clone();
+            std::thread::spawn(move || eng.bell.wait(Duration::from_secs(60), heard))
+        };
+        let t = Instant::now();
+        search(false);
+        assert_eq!(eng.care(), Care::Searching);
+        assert!(matches!(rx.try_iter().collect::<Vec<_>>()[..], [Job::Searched]));
+        waiting.join().unwrap();
+        eng.bell.wait(Duration::from_secs(60), heard); // (it rang before this began to wait)
+        assert!(t.elapsed() < Duration::from_secs(30));
+        search(false);
+        search(true);
+        assert_eq!((eng.care(), rx.try_iter().count()), (Care::Searching, 0), "once");
+    }
+
+    /// xorshift64*
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n
+        }
+    }
+
+    /// Listings that differ at random from what the index has: what [`compare`] finds is what a name by name look finds.
+    #[test]
+    fn a_folder_and_its_listing() {
+        let mut rng = Rng(7);
+        for round in 0..400 {
+            let mut x = Index::new();
+            let top = x.add_root("1:", Meta::default());
+            let meta = |rng: &mut Rng| {
+                let dir = rng.below(3) == 0;
+                Meta { size: if dir { 0 } else { rng.below(3) as u64 }, mtime: crate::index::filetime(1 + rng.below(3) as u32), ctime: 0, attr: if dir { ATTR_DIR } else { 0x20 } }
+            };
+            // Names that sort differently here and on the disk, in a base, after it, dead, and twice.
+            let name = |rng: &mut Rng| ["a", "B", "a_b", "ab", "PoolPart.1x", "\u{fc}", "Z_", "zz"][rng.below(8)].repeat(1 + rng.below(3));
+            for i in 0..rng.below(30) {
+                let (n, m) = (name(&mut rng), meta(&mut rng));
+                let e = x.push(top, n.as_bytes(), m);
+                if rng.below(5) == 0 {
+                    x.kill(e);
+                }
+                if i == 15 {
+                    x.compact();
+                }
+            }
+            let (mut l, mut listed) = (Listing::default(), HashSet::new());
+            let here: Vec<u32> = x.children(top).collect();
+            for i in 0..here.len() + rng.below(6) {
+                let (n, m) = match here.get(i).filter(|_| rng.below(8) > 0) {
+                    Some(&e) => (String::from_utf8(x.name(e).to_vec()).unwrap(), if rng.below(4) == 0 { meta(&mut rng) } else { x.meta(e) }),
+                    None => (name(&mut rng), meta(&mut rng)),
+                };
+                if listed.insert(n.clone()) {
+                    l.items.push(Item { name_start: l.names.len() as u32, name_len: n.len() as u32, meta: m, child: NONE, link: false });
+                    l.names.extend_from_slice(n.as_bytes());
+                }
+            }
+            if rng.below(2) == 0 {
+                l.items.reverse();
+            }
+            let hidden = |l: &Listing, it: &Item| round % 2 == 0 && it.meta.attr & ATTR_DIR != 0 && scan::is_pool_part(l.name(it));
+            let renamed = |l: &Listing, it: &Item| round % 3 == 0 && l.name(it).starts_with(b"a");
+            let d = compare(&x, x.roots[0].entry, &l, |it| hidden(&l, it), |it| renamed(&l, it));
+            // Everything it says, done: the folder is as listed, each name once.
+            let after: BTreeSet<(Vec<u8>, u64, u32, bool)> = {
+                let mut left: Vec<(Vec<u8>, Meta, bool)> = x.children(x.roots[0].entry).filter(|e| !d.gone.contains(e)).map(|e| (x.name(e).to_vec(), d.changed.iter().find(|c| c.0 == e).map_or(x.meta(e), |c| c.1), false)).collect();
+                left.extend(d.new.iter().map(|&i| (l.name(&l.items[i]).to_vec(), l.items[i].meta, true)));
+                let n = left.len();
+                let set: BTreeSet<_> = left.into_iter().map(|(name, m, new)| (name, if m.attr & ATTR_DIR != 0 { 0 } else { m.size }, m.attr, new && m.attr & ATTR_DIR != 0)).collect();
+                assert_eq!(set.len(), n, "round {round}: a name twice");
+                set
+            };
+            let had = |it: &Item| x.children(x.roots[0].entry).any(|e| x.name(e) == l.name(it) && x.is_dir(e));
+            let want = l.items.iter().filter(|it| !hidden(&l, it)).map(|it| {
+                let dir = it.meta.attr & ATTR_DIR != 0;
+                (l.name(it).to_vec(), if dir { 0 } else { it.meta.size }, it.meta.attr, dir && (renamed(&l, it) || !had(it)))
+            });
+            assert_eq!(after, want.collect(), "round {round}");
+            assert!(d.changed.iter().all(|(e, m)| meta_differs(&x.meta(*e), m)), "round {round}: nothing changed there");
+        }
+    }
+
+    /// Folders found while a batch is looked at are those the index has at that moment.
+    #[test]
+    fn folders_found_in_a_batch() {
+        let mut x = Index::new();
+        let dir = Meta { attr: ATTR_DIR, ..Default::default() };
+        let mut rng = Rng(3);
+        let mut all = vec![x.add_root("1:", dir), x.add_root(r"\\nas\media", dir), x.add_root(r"1:\in\own", dir)];
+        for i in 0..600 {
+            let (parent, name) = (all[rng.below(all.len())], ["In", "own", "a", "b", "\u{dc}"][rng.below(5)].as_bytes());
+            if x.children(parent).any(|c| x.name(c) == name) {
+                continue;
+            }
+            all.push(x.push(parent, name, if i % 9 == 0 { Meta::default() } else { dir }));
+            if x.len() == 100 {
+                x.compact();
+                all = (0..x.len() as u32).filter(|&e| x.is_dir(e)).collect();
+            } else if !x.is_dir(all[all.len() - 1]) {
+                all.pop();
+            }
+        }
+        let mut found = Found::default();
+        for i in 0..4000 {
+            let mut path = x.path(all[rng.below(all.len())]);
+            for _ in 0..rng.below(3) {
+                path = format!(r"{path}\{}", ["in", "OWN", "a", "x", "\u{fc}"][rng.below(5)]);
+            }
+            // One step up at a time, as it was done before.
+            let mut p = path.as_str();
+            let slow = loop {
+                match x.lookup(p).filter(|&e| x.is_dir(e)) {
+                    Some(e) => break Some((x.path(e), p.len())),
+                    None => match p.rfind('\\') {
+                        Some(i) => p = &p[..i],
+                        None => break None,
+                    },
+                }
+            };
+            let fast = found.nearest(&x, &path);
+            assert_eq!(fast.map(|(e, len)| (x.path(e).to_lowercase(), len)), slow.map(|(p, len)| (p.to_lowercase(), len)), "{path}");
+            if i % 40 == 0 {
+                // Some go, and others come in their place.
+                let e = all[3 + rng.below(all.len() - 3)];
+                let (parent, name) = (x.parent[e as usize], x.name(e).to_vec());
+                x.kill(e);
+                if x.is_alive(parent) {
+                    all.push(x.push(parent, &name, dir));
+                }
+                all.retain(|&e| x.is_alive(e));
+            }
+        }
     }
 
     /// The index never claims to be further in a journal than what has been looked at.
@@ -1868,6 +2237,11 @@ mod tests {
         u.on_dirty(root.clone(), vec![root.clone()], Vec::new(), None);
         u.apply_waiting();
         assert_eq!(u.eng.read().live, 2);
+        // One in which nothing is different leaves the index as it is (and the window without a reason to search again).
+        let before = u.eng.read().changes;
+        u.on_dirty(root.clone(), vec![root.clone()], Vec::new(), None);
+        u.apply_waiting();
+        assert_eq!(u.eng.read().changes, before);
         u.on_rescan(&root, None);
         assert!(u.running.len() == 1 && u.put_off.is_empty(), "asked for: at once, and that covers what was missed");
         u.on_rescan(&root, None);
