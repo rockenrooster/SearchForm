@@ -207,8 +207,8 @@ fn bytes_of(w: &[u16]) -> Vec<u8> {
     w.iter().flat_map(|c| c.to_le_bytes()).collect()
 }
 
-/// Puts the files on the clipboard as Explorer's Copy does (paste in Explorer copies them).
-pub fn copy_files(hwnd: HWND, paths: &[String]) -> bool {
+/// Puts the files on the clipboard as Explorer's Copy does (paste in Explorer copies them), or its Cut (it moves them).
+pub fn copy_files(hwnd: HWND, paths: &[String], cut: bool) -> bool {
     // DROPFILES { pFiles = 20, pt, fNC, fWide = 1 } then a double-NUL-terminated list.
     let mut data = Vec::with_capacity(20 + paths.iter().map(|p| p.len() * 2 + 2).sum::<usize>() + 2);
     data.extend_from_slice(&20u32.to_le_bytes());
@@ -222,7 +222,7 @@ pub fn copy_files(hwnd: HWND, paths: &[String]) -> bool {
     let effect = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) };
     let text: String = paths.join("\r\n");
     let t: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    set_clipboard(hwnd, &[(15 /* CF_HDROP */, data), (effect, 1u32.to_le_bytes().to_vec()), (13, bytes_of(&t))])
+    set_clipboard(hwnd, &[(15 /* CF_HDROP */, data), (effect, (1 + cut as u32).to_le_bytes().to_vec()), (13, bytes_of(&t))])
 }
 
 fn set_clipboard(hwnd: HWND, formats: &[(u32, Vec<u8>)]) -> bool {
@@ -249,17 +249,18 @@ fn set_clipboard(hwnd: HWND, formats: &[(u32, Vec<u8>)]) -> bool {
     true
 }
 
-/// Moves the files to the Recycle Bin, after Windows' own confirmation. True if the user went ahead.
-pub fn recycle(hwnd: HWND, paths: &[String]) -> bool {
-    file_operation(hwnd, FO_DELETE, paths, None)
+/// Moves the files to the Recycle Bin, or deletes them `for_good`, after Windows' own question. True if the user went ahead.
+pub fn delete(hwnd: HWND, paths: &[String], for_good: bool) -> bool {
+    file_operation(hwnd, FO_DELETE, paths, None, !for_good)
 }
 
 /// Renames a file or folder as Explorer does (which can undo it); Windows asks if something is in the way.
 pub fn rename(hwnd: HWND, from: &str, to: &str) -> bool {
-    file_operation(hwnd, FO_RENAME, &[from.to_string()], Some(to))
+    file_operation(hwnd, FO_RENAME, &[from.to_string()], Some(to), true)
 }
 
-fn file_operation(hwnd: HWND, what: u32, paths: &[String], to: Option<&str>) -> bool {
+/// `undo`: so that Explorer can undo it (what is deleted goes to the Recycle Bin).
+fn file_operation(hwnd: HWND, what: u32, paths: &[String], to: Option<&str>, undo: bool) -> bool {
     let list = |paths: &mut dyn Iterator<Item = &str>| -> Vec<u16> { paths.flat_map(|p| p.encode_utf16().chain([0])).chain([0]).collect() };
     let from = list(&mut paths.iter().map(String::as_str));
     let to = to.map(|t| list(&mut [t].into_iter()));
@@ -268,7 +269,7 @@ fn file_operation(hwnd: HWND, what: u32, paths: &[String], to: Option<&str>) -> 
     op.wFunc = what;
     op.pFrom = from.as_ptr();
     op.pTo = to.as_ref().map_or(std::ptr::null(), |t| t.as_ptr());
-    op.fFlags = (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING) as u16;
+    op.fFlags = if undo { (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING) as u16 } else { 0 };
     // SAFETY: double-NUL-terminated lists; Windows asks for confirmation itself.
     let r = unsafe { SHFileOperationW(&mut op) };
     // What it gives up on without a word: a drive's root, no access, a path it finds too long or not there (any more).

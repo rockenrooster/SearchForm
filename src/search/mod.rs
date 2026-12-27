@@ -145,10 +145,10 @@ impl Node {
         }
     }
 
-    /// The positive text terms, for highlighting matches in results.
+    /// The positive text terms (regexes too), for highlighting matches in results.
     pub fn highlights(&self, out: &mut Vec<Text>) {
         match self {
-            Node::Leaf(Leaf::Text(t)) if !t.mods.regex => out.push(t.clone()),
+            Node::Leaf(Leaf::Text(t)) => out.push(t.clone()),
             Node::And(v) | Node::Or(v) => v.iter().for_each(|n| n.highlights(out)),
             _ => {}
         }

@@ -9,18 +9,18 @@ pub mod menu;
 pub mod options;
 pub mod shell;
 pub mod theme;
+mod tip;
 pub mod tray;
 
 use std::cell::RefCell;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, DrawTextW, ETO_OPAQUE, EndPaint, ExtTextOutW, HDC, InvalidateRect, PAINTSTRUCT, SelectObject,
-    SetBkColor, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    DT_VCENTER, DrawTextW, ETO_OPAQUE, EndPaint, ExtTextOutW, GetMonitorInfoW, HDC, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromRect, PAINTSTRUCT, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::OleInitialize;
@@ -29,16 +29,17 @@ use windows_sys::Win32::UI::Controls::{
     ICC_HOTKEY_CLASS, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
     LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVIF_STATE, LVM_ENSUREVISIBLE, LVM_GETNEXTITEM,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
-    LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, LVN_ODFINDITEMW,
+    HDN_DIVIDERDBLCLICKA, HDN_DIVIDERDBLCLICKW, LVM_REDRAWITEMS, LVM_SETCOLUMNWIDTH, LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_ENDSCROLL, LVN_GETDISPINFOW, LVN_ITEMACTIVATE,
+    LVN_ITEMCHANGED, LVN_ODFINDITEMW, LVN_ODSTATECHANGED, NM_KILLFOCUS, NM_SETFOCUS, NMHEADERW, NMITEMACTIVATE,
     LVNI_FOCUSED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP, LVS_OWNERDATA, LVS_REPORT,
     LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, LVSIL_SMALL, NM_CUSTOMDRAW,
     LVM_EDITLABELW, LVM_GETEDITCONTROL, LVN_BEGINLABELEDITW, LVN_ENDLABELEDITW, LVS_EDITLABELS, LVM_GETSELECTEDCOUNT, LVM_SETSELECTIONMARK, NM_CLICK, NMHDR, NMLISTVIEW, NMLVDISPINFOW, EM_GETSEL, EM_REPLACESEL, EM_SETCUEBANNER, EM_SETSEL,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
-    VK_F2, VK_F3, VK_F5, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_UP, MOD_NOREPEAT, TME_LEAVE,
-    TRACKMOUSEEVENT, TrackMouseEvent,
+    GetFocus, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey, VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
+    VK_F1, VK_F2, VK_F3, VK_F5, VK_INSERT, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_SUBTRACT, VK_TAB, VK_UP,
+    MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows_sys::Win32::UI::Shell::{NIN_SELECT, SHFILEINFOW, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGetFileInfoW};
 
@@ -48,7 +49,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows_sys::w;
 
-use crate::config::Settings;
+use crate::config::{Settings, TEXT_SIZES};
 use crate::priority;
 use searchform::engine::{Engine, Query, Results};
 use searchform::index::filetime;
@@ -77,6 +78,9 @@ const SEARCH_TEXT: usize = 0x5346_5354;
 const TIMER_RESEARCH: usize = 1;
 const TIMER_STATUS: usize = 2;
 const TIMER_TRAY: usize = 3;
+const TIMER_TIP: usize = 4;
+/// A column's divider was double-clicked (wparam: its index): it is made to fit what its rows in view say.
+const WM_FIT: u32 = WM_APP + 10;
 const HOTKEY_ID: i32 = 1;
 
 /// The filter button's choices: label and the search they add.
@@ -174,11 +178,26 @@ pub struct App {
     edit_frame: RECT,
     status: RECT,
     tray: bool,
+    /// What the tray icon says about itself.
+    tray_tip: &'static str,
     taskbar_created: u32,
+    /// Not closed to the tray; minimized counts as visible too.
     visible: bool,
+    minimized: bool,
+    /// The index has changed since the last search.
     stale: bool,
     /// A refresh after index changes is scheduled.
     refresh_armed: bool,
+    /// Where the keyboard was when another window came to the front: the search box or the list.
+    focus: HWND,
+    /// The row under the mouse, and the cell it is over (row, column).
+    hot_row: Option<usize>,
+    over: Option<(usize, usize)>,
+    tip: tip::Tip,
+    /// The size of what is selected (None: too much of it to add up), until the selection changes.
+    selected_size: std::cell::Cell<Option<Option<u64>>>,
+    /// The drives of the index that aren't there now.
+    away: Vec<String>,
     /// When the list was last clicked: rows stay where they are while that may be the start of a double-click.
     clicked: Option<Instant>,
     /// Enter was pressed before the results of what was typed came: the command to run once they are there.
@@ -216,6 +235,29 @@ fn key_down(vk: u16) -> bool {
     unsafe { GetKeyState(vk as i32) < 0 }
 }
 
+/// How long the window waits before it searches again because the index changed: what that costs (four threads for as long
+/// as the last search took) stays below a tenth of one processor's time in front, and a fiftieth behind other windows.
+fn refresh_delay(took: Duration, front: bool) -> u32 {
+    let cost = 4 * took.as_millis().min(100_000) as u32;
+    if front { (cost * 10).clamp(500, 3000) } else { (cost * 50).clamp(3000, 30_000) }
+}
+
+/// Does nothing of a window show: is all of it behind others, or on another desktop? (With the desktop composed, Windows
+/// doesn't say: no part of a window that shows again has to be painted.)
+fn covered(hwnd: HWND) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    const POINTS: i32 = 12; // each way
+    let (mut cloaked, mut r) = (0u32, RECT::default());
+    // SAFETY: plain calls about our window, with out-parameters of the stated size.
+    unsafe {
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, (&mut cloaked as *mut u32).cast(), 4);
+        GetWindowRect(hwnd, &mut r);
+        let at = |from: i32, to: i32, i: i32| from + (to - from) * (2 * i + 1) / (2 * POINTS);
+        let shows = |i: i32| GetAncestor(WindowFromPoint(POINT { x: at(r.left, r.right, i % POINTS), y: at(r.top, r.bottom, i / POINTS) }), GA_ROOTOWNER) == hwnd;
+        cloaked != 0 || !(0..POINTS * POINTS).any(shows)
+    }
+}
+
 impl App {
     fn query(&self) -> Query {
         let s = &self.settings;
@@ -238,6 +280,48 @@ impl App {
         self.seq += 1;
         self.searcher.submit(self.seq, Query { refresh, ..self.query() });
         self.stale = false;
+    }
+
+    /// The index has changed: searches again after a while, unless the window is closed or minimized.
+    fn changed(&mut self) {
+        self.stale = true;
+        if self.visible && !self.minimized && !self.refresh_armed {
+            self.refresh_armed = true;
+            // SAFETY: our window.
+            unsafe { SetTimer(self.hwnd, TIMER_RESEARCH, refresh_delay(self.results.took, GetForegroundWindow() == self.hwnd), None) };
+        }
+    }
+
+    /// The time for that has come.
+    fn refresh(&mut self) {
+        // Not between the two clicks of a double-click: the second would open what moved there.
+        // SAFETY: plain calls.
+        let double = Duration::from_millis(unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
+        let clicked = self.clicked.and_then(|t| double.checked_sub(t.elapsed()));
+        // Nor while nobody sees it; it is looked at again soon whether that is still so.
+        let later = clicked.or_else(|| (self.visible && !self.minimized && covered(self.hwnd)).then_some(Duration::from_secs(2)));
+        if let Some(later) = later {
+            unsafe { SetTimer(self.hwnd, TIMER_RESEARCH, later.as_millis() as u32 + 1, None) };
+            return;
+        }
+        self.refresh_armed = false;
+        if self.visible && !self.minimized {
+            self.submit(true);
+        }
+    }
+
+    /// Minimized, SearchForm is in the background as in the tray; the window that is back searches at once.
+    fn set_minimized(&mut self, minimized: bool) {
+        if !self.visible || self.minimized == minimized {
+            return;
+        }
+        self.minimized = minimized;
+        if minimized {
+            priority::lower();
+        } else {
+            priority::raise();
+            self.search();
+        }
     }
 
     /// What is shown is what the search box and the toggles say now, from the index as it is now.
@@ -304,6 +388,9 @@ impl App {
         }
         // SAFETY: plain calls on our windows.
         unsafe { InvalidateRect(self.list, std::ptr::null(), 0) };
+        self.over = None; // (another file may be under the mouse)
+        self.tip.hide();
+        self.selected_size.set(None);
         self.invalidate_status();
         self.update_title();
     }
@@ -348,7 +435,7 @@ impl App {
             buttons.push((b, r));
             *x -= w + m.px(4);
         };
-        place(&mut x, m.px(104), Button::Filter, &mut buttons);
+        place(&mut x, m.text_px(104), Button::Filter, &mut buttons);
         x -= m.px(4);
         for b in [Button::Regex, Button::Path, Button::Word, Button::Case] {
             place(&mut x, sq, b, &mut buttons);
@@ -431,13 +518,20 @@ impl App {
             fill(hdc, &self.status, t.back);
             fill(hdc, &RECT { bottom: self.status.top + 1, ..self.status }, t.border);
             SelectObject(hdc, m.font);
+            let pad = m.px(10);
+            let mut area = RECT { left: self.status.left + pad, top: self.status.top + 1, right: self.status.right - pad, bottom: self.status.bottom };
+            let (right, color) = self.status_right();
+            SetTextColor(hdc, color);
+            draw(hdc, &right, &area, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            // What is left of the line is for the other text.
+            if !right.is_empty() {
+                area.right -= text_width(hdc, &right) + m.px(16);
+            }
             let (left, color) = self.status_left();
             SetTextColor(hdc, color);
-            let pad = m.px(10);
-            let area = RECT { left: self.status.left + pad, top: self.status.top + 1, right: self.status.right - pad, bottom: self.status.bottom };
-            draw(hdc, &left, &area, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            SetTextColor(hdc, t.dim);
-            draw(hdc, &self.status_right(), &area, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            if area.right > area.left {
+                draw(hdc, &left, &area, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
         }
     }
 
@@ -458,24 +552,40 @@ impl App {
         }
         let sel = list::send(self.list, windows_sys::Win32::UI::Controls::LVM_GETSELECTEDCOUNT, 0, 0) as usize;
         if sel > 0 {
-            let idx = self.engine.index.read().unwrap_or_else(|p| p.into_inner());
-            let mut bytes = 0u64;
-            if idx.epoch == self.results.epoch && sel <= 100_000 {
-                for row in list::selected_rows(self.list) {
-                    if let Some(id) = self.results.ids.get(row) {
-                        if (id as usize) < idx.len() {
-                            bytes += idx.size(id);
-                        }
-                    }
-                }
+            s.push_str(&format!("   ·   {} selected", thousands(sel as u64)));
+            let size = self.selected_size.get().unwrap_or_else(|| self.size_of_selection(sel));
+            self.selected_size.set(Some(size));
+            if let Some(bytes) = size {
+                s.push_str(&format!(", {}", win::format_size(bytes)));
             }
-            s.push_str(&format!("   ·   {} selected, {}", thousands(sel as u64), win::format_size(bytes)));
         }
         (s, self.theme.fore)
     }
 
-    fn status_right(&self) -> String {
+    /// The size of the `n` selected files and folders together; None if it would take long to find out which they are.
+    fn size_of_selection(&self, n: usize) -> Option<u64> {
+        use rayon::prelude::*;
+        let ids = &self.results.ids;
+        let idx = self.engine.index.read().unwrap_or_else(|p| p.into_inner());
+        let size = |row: usize| ids.get(row).filter(|&id| (id as usize) < idx.len()).map_or(0, |id| idx.size(id));
+        if idx.epoch != self.results.epoch {
+            None
+        } else if n == ids.len() {
+            Some((0..n).into_par_iter().with_min_len(1 << 16).map(size).sum())
+        } else {
+            (n <= 100_000).then(|| list::selected_rows(self.list).into_iter().map(size).sum())
+        }
+    }
+
+    fn status_right(&self) -> (String, u32) {
         let st = self.engine.status();
+        if st.stopped {
+            return ("Files are no longer followed after an error (see the log): please start SearchForm again".into(), self.theme.error);
+        }
+        (self.status_of(&st), self.theme.dim)
+    }
+
+    fn status_of(&self, st: &searchform::engine::Status) -> String {
         if !st.loaded {
             return "Loading the index…".into();
         }
@@ -492,6 +602,98 @@ impl App {
             }
         }
         String::new()
+    }
+
+    fn painter<'a>(&'a self, idx: &'a searchform::index::Index) -> list::Paint<'a> {
+        list::Paint {
+            list: self.list,
+            notify: self.hwnd,
+            cols: &self.cols,
+            ids: &self.results.ids,
+            epoch: self.results.epoch,
+            highlights: &self.results.highlights,
+            regexes: &self.results.regexes,
+            // SAFETY: plain call.
+            focused: unsafe { GetFocus() } == self.list,
+            hot: self.hot_row,
+            away: &self.away,
+            theme: &self.theme,
+            metrics: &self.metrics,
+            index: idx,
+        }
+    }
+
+    /// The mouse is at this point of the list, or not over it (any more).
+    fn hover(&mut self, at: Option<(i32, i32)>) {
+        let over = at.and_then(|(x, y)| list::cell_at(self.list, x, y));
+        let row = over.map(|c| c.0);
+        if row != self.hot_row {
+            for r in [self.hot_row, row].into_iter().flatten() {
+                list::send(self.list, LVM_REDRAWITEMS, r, r as isize);
+            }
+            self.hot_row = row;
+        }
+        if over != self.over {
+            self.over = over;
+            self.tip.hide();
+            let mut wait = 400u32;
+            // SAFETY: an out-parameter of the size this asks for; our window.
+            unsafe {
+                SystemParametersInfoW(SPI_GETMOUSEHOVERTIME, 0, (&mut wait as *mut u32).cast(), 0);
+                if over.is_some() { SetTimer(self.hwnd, TIMER_TIP, wait, None) } else { KillTimer(self.hwnd, TIMER_TIP) as usize };
+            }
+        }
+    }
+
+    /// The mouse has rested on a cell: if not all it says is to be seen, a tooltip shows it.
+    fn show_tip(&mut self) {
+        let Some((row, col)) = self.over else { return };
+        let cut = {
+            let idx = self.engine.index.read().unwrap_or_else(|p| p.into_inner());
+            list::cut_off(&self.painter(&idx), row, col)
+        };
+        if let Some((mut cell, text)) = cut {
+            // SAFETY: a rectangle is two points.
+            unsafe { windows_sys::Win32::Graphics::Gdi::MapWindowPoints(self.list, std::ptr::null_mut(), (&mut cell as *mut RECT).cast(), 2) };
+            self.tip.show(&text, &cell, self.metrics.font);
+        }
+    }
+
+    /// Makes a column as wide as what its rows in view say.
+    fn fit_column(&mut self, column: usize) {
+        let width = {
+            let idx = self.engine.index.read().unwrap_or_else(|p| p.into_inner());
+            list::fitting_width(&self.painter(&idx), column)
+        };
+        if width > 0 {
+            list::send(self.list, LVM_SETCOLUMNWIDTH, column, width.min(self.metrics.px(3000)) as isize);
+        }
+    }
+
+    /// The next larger or smaller text (0: Windows' own size).
+    fn resize_text(&mut self, step: i32) {
+        let now = self.settings.text_size;
+        let size = match step {
+            0 => Some(&100),
+            1.. => TEXT_SIZES.iter().find(|&&s| s > now),
+            _ => TEXT_SIZES.iter().rev().find(|&&s| s < now),
+        };
+        if let Some(&size) = size.filter(|s| **s != now) {
+            // The columns as well, so that what fitted still does.
+            let cols: Vec<(list::Col, i32)> = list::current(self.list, &self.cols, &self.metrics).into_iter().map(|(c, w)| (c, (w * size + now / 2) / now)).collect();
+            self.settings.text_size = size;
+            self.apply_metrics(self.metrics.dpi);
+            self.set_columns(cols);
+            self.settings.save();
+            // SAFETY: our window.
+            unsafe { InvalidateRect(self.hwnd, std::ptr::null(), 1) };
+        }
+    }
+
+    fn set_on_top(&mut self, on: bool) {
+        self.settings.on_top = on;
+        // SAFETY: our window.
+        unsafe { SetWindowPos(self.hwnd, if on { HWND_TOPMOST } else { HWND_NOTOPMOST }, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
     }
 
     fn selected_ids(&self) -> Vec<u32> {
@@ -539,6 +741,12 @@ impl App {
         list::set_sort_arrow(self.list, self.cols.len(), col, desc);
     }
 
+    /// As a click on the column's header does: sorted so already, the other way round.
+    fn sort_or_turn(&mut self, key: SortKey) {
+        let desc = if self.settings.sort == key { !self.settings.sort_desc } else { key.descending_first() };
+        self.set_sort(key, desc);
+    }
+
     fn set_sort(&mut self, key: SortKey, desc: bool) {
         self.show_sort(key, desc);
         self.search();
@@ -555,28 +763,31 @@ impl App {
         } else {
             cols.push((c, c.width()));
         }
+        self.set_columns(cols);
+        unsafe { InvalidateRect(self.list, std::ptr::null(), 1) };
+        self.settings.save();
+    }
+
+    /// Shows these columns, with their widths at 100% scaling.
+    fn set_columns(&mut self, cols: Vec<(list::Col, i32)>) {
         list::set_columns(self.list, &cols, &self.metrics);
         self.cols = cols.iter().map(|x| x.0).collect();
         self.settings.columns = cols;
         let (key, desc) = (self.settings.sort, self.settings.sort_desc);
         self.show_sort(key, desc);
-        unsafe { InvalidateRect(self.list, std::ptr::null(), 1) };
-        self.settings.save();
     }
 
     fn apply_metrics(&mut self, dpi: u32) {
         let cols = list::current(self.list, &self.cols, &self.metrics);
-        let old = std::mem::replace(&mut self.metrics, Metrics::create(dpi));
+        let old = std::mem::replace(&mut self.metrics, Metrics::create(dpi, self.settings.text_size));
+        self.tip.hide();
         // SAFETY: giving the controls the new fonts before the old ones go.
         unsafe {
             SendMessageW(self.edit, WM_SETFONT, self.metrics.big as usize, 1);
             SendMessageW(self.list, WM_SETFONT, self.metrics.font as usize, 1);
         }
         old.destroy();
-        list::set_columns(self.list, &cols, &self.metrics);
-        self.cols = cols.iter().map(|x| x.0).collect();
-        let (key, desc) = (self.settings.sort, self.settings.sort_desc);
-        self.show_sort(key, desc);
+        self.set_columns(cols);
         self.layout();
     }
 
@@ -591,12 +802,13 @@ impl App {
         }
         // The WM_SIZE of a restored window came while the state was borrowed (this call): it was skipped.
         self.layout();
-        self.visible = true;
+        (self.visible, self.minimized, self.focus) = (true, false, self.edit);
         self.search(); // (someone is here: what has changed comes in now)
     }
 
     fn hide(&mut self) {
         self.remember_window();
+        self.hover(None);
         // SAFETY: our window.
         unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         self.visible = false;
@@ -610,7 +822,12 @@ impl App {
         // SAFETY: our window.
         if unsafe { GetWindowPlacement(self.hwnd, &mut wp) } != 0 {
             let r = wp.rcNormalPosition;
-            self.settings.window = Some((r.left, r.top, r.right - r.left, r.bottom - r.top, wp.showCmd == SW_SHOWMAXIMIZED as u32));
+            // (Counted from the corner of the work area: not the screen's, if the taskbar is at its top or left.)
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            unsafe { GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut mi) };
+            let (x, y) = (r.left + mi.rcWork.left - mi.rcMonitor.left, r.top + mi.rcWork.top - mi.rcMonitor.top);
+            let maximized = wp.showCmd == SW_SHOWMAXIMIZED as u32 || (wp.showCmd == SW_SHOWMINIMIZED as u32 && wp.flags & WPF_RESTORETOMAXIMIZED != 0);
+            self.settings.window = Some((x, y, r.right - r.left, r.bottom - r.top, maximized));
         }
         self.settings.columns = list::current(self.list, &self.cols, &self.metrics);
     }
@@ -656,6 +873,11 @@ fn draw(hdc: HDC, text: &str, r: &RECT, flags: u32) {
     unsafe { DrawTextW(hdc, w.as_ptr(), w.len() as i32 - 1, &mut rr, flags | DT_NOPREFIX) };
 }
 
+/// How wide `text` is, in the font that is selected.
+fn text_width(hdc: HDC, text: &str) -> i32 {
+    if text.is_empty() { 0 } else { list::extent(hdc, &text.encode_utf16().collect::<Vec<_>>()) }
+}
+
 fn fill(hdc: HDC, r: &RECT, color: u32) {
     if r.right <= r.left || r.bottom <= r.top {
         return;
@@ -690,6 +912,7 @@ const ID_PROPERTIES: u32 = 6;
 const ID_RENAME: u32 = 7;
 const ID_EXCLUDE: u32 = 8;
 const ID_DISKS: u32 = 9;
+const ID_CUT: u32 = 10;
 
 fn context_menu(hwnd: HWND, at_cursor: bool) {
     let Some((paths, list)) = with_app(|a| (a.selected_paths(), a.list)) else { return };
@@ -715,6 +938,7 @@ fn context_menu(hwnd: HWND, at_cursor: bool) {
         (ID_COPY_PATH, "Copy full &path\tCtrl+Shift+C"),
         (ID_COPY_NAME, "Copy &name"),
         (ID_COPY_FILES, "&Copy\tCtrl+C"),
+        (ID_CUT, "Cu&t\tCtrl+X"),
     ];
     if let [path] = &paths[..] {
         let (root, dir) = with_app(|a| a.kind_of(path)).unwrap_or_default();
@@ -736,6 +960,16 @@ fn context_menu(hwnd: HWND, at_cursor: bool) {
 fn command(hwnd: HWND, id: u32, paths: &[String]) {
     if paths.is_empty() {
         return; // (copying nothing would empty the clipboard)
+    }
+    if matches!(id, ID_OPEN | ID_REVEAL | ID_PROPERTIES) {
+        // On a drive that is only in the index: say so, instead of what Windows has to say about a missing file.
+        let away = with_app(|a| a.engine.status().away).unwrap_or_default();
+        let on = |p: &String| away.iter().map(|d| &d.0).find(|d| p.strip_prefix(&d[..]).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')));
+        if let Some((p, drive)) = paths.iter().find_map(|p| Some((p, on(p)?))) {
+            let text = format!("{p}\n\nDrive {drive} isn't connected now. SearchForm still finds its files as they were when it was last there (Tools > Options takes them out of the index).");
+            message_box(hwnd, &text, MB_OK | MB_ICONINFORMATION);
+            return;
+        }
     }
     match id {
         ID_OPEN => {
@@ -759,8 +993,8 @@ fn command(hwnd: HWND, id: u32, paths: &[String]) {
             let names: Vec<&str> = paths.iter().map(|p| p.rsplit('\\').next().unwrap_or(p)).collect();
             shell::copy_text(hwnd, &names.join("\r\n"));
         }
-        ID_COPY_FILES => {
-            shell::copy_files(hwnd, paths);
+        ID_COPY_FILES | ID_CUT => {
+            shell::copy_files(hwnd, paths, id == ID_CUT);
         }
         ID_PROPERTIES => shell::properties(&paths[0]),
         ID_RENAME => rename(&paths[0]),
@@ -830,15 +1064,15 @@ fn renamed(hwnd: HWND, text: *const u16) {
     with_app(|a| a.search()); // (it wasn't refreshed meanwhile)
 }
 
-/// Moves files to the Recycle Bin. Never a whole drive or an added folder: those are SearchForm's roots, not files
-/// of a search.
-fn recycle(hwnd: HWND, paths: &[String]) {
+/// Moves files to the Recycle Bin, or deletes them `for_good`. Never a whole drive or an added folder: those are
+/// SearchForm's roots, not files of a search.
+fn delete(hwnd: HWND, paths: &[String], for_good: bool) {
     let roots = with_app(|a| a.engine.index.read().unwrap_or_else(|p| p.into_inner()).roots.iter().map(|r| r.path.to_lowercase()).collect::<Vec<_>>()).unwrap_or_default();
     if let Some(p) = paths.iter().find(|p| roots.contains(&p.to_lowercase())) {
         message_box(hwnd, &format!("{p} is a whole indexed drive or folder: SearchForm doesn't delete those."), MB_OK | MB_ICONWARNING);
         return;
     }
-    if !paths.is_empty() && shell::recycle(hwnd, paths) {
+    if !paths.is_empty() && shell::delete(hwnd, paths, for_good) {
         with_app(|a| a.search());
     }
 }
@@ -1001,7 +1235,11 @@ fn run_menu(hwnd: HWND, id: u32) {
         },
         EXIT => quit(hwnd),
         SELECT_ALL => {
-            with_app(|a| set_state(a.list, usize::MAX, LVIS_SELECTED, LVIS_SELECTED));
+            with_app(|a| {
+                set_state(a.list, usize::MAX, LVIS_SELECTED, LVIS_SELECTED);
+                a.selected_size.set(None);
+                a.invalidate_status();
+            });
         }
         INVERT => {
             with_app(|a| {
@@ -1010,10 +1248,13 @@ fn run_menu(hwnd: HWND, id: u32) {
                 for row in before {
                     set_state(a.list, row, 0, LVIS_SELECTED);
                 }
+                a.selected_size.set(None);
+                a.invalidate_status();
             });
         }
         RENAME => command(hwnd, ID_RENAME, &selected()),
-        DELETE => recycle(hwnd, &selected()),
+        CUT => command(hwnd, ID_CUT, &selected()),
+        DELETE | DELETE_FOR_GOOD => delete(hwnd, &selected(), id == DELETE_FOR_GOOD),
         PROPERTIES => command(hwnd, ID_PROPERTIES, &selected()),
         i if (SORT..SORT + SORTS.len() as u32).contains(&i) => {
             let key = SORTS[(i - SORT) as usize];
@@ -1030,6 +1271,15 @@ fn run_menu(hwnd: HWND, id: u32) {
         }
         REFRESH => {
             with_app(|a| a.search());
+        }
+        ON_TOP => {
+            with_app(|a| {
+                a.set_on_top(!a.settings.on_top);
+                a.settings.save();
+            });
+        }
+        TEXT_LARGER | TEXT_SMALLER | TEXT_NORMAL => {
+            with_app(|a| a.resize_text(match id { TEXT_LARGER => 1, TEXT_SMALLER => -1, _ => 0 }));
         }
         i if (COLUMN..COLUMN + list::Col::ALL.len() as u32).contains(&i) => {
             let c = list::Col::ALL[(i - COLUMN) as usize];
@@ -1137,8 +1387,9 @@ fn help(hwnd: HWND) {
          dupe:   sizedupe:   (duplicate names or sizes among the results)\n\
          startwith:abc   endwith:.log\n\
          audio:  video:  pic:  doc:  zip:  exe:\n\n\
-         Enter opens, Ctrl+Enter opens the folder, Ctrl+Shift+C copies the path,\n\
-         Delete sends to the Recycle Bin, Alt+Enter shows Properties.",
+         Enter opens, Ctrl+Enter opens the folder, Alt+Enter shows Properties,\n\
+         Ctrl+Shift+C copies the path, Delete sends to the Recycle Bin.\n\
+         Tab goes to the list and back, Ctrl+H to recent searches, Ctrl+1 to 8 sort.",
         MB_OK | MB_ICONINFORMATION,
     );
 }
@@ -1168,177 +1419,248 @@ pub fn quit(hwnd: HWND) {
     unsafe { DestroyWindow(hwnd) };
 }
 
-/// Handles keys before the controls see them. True when handled.
+/// What a key does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Do {
+    /// A command of the menu.
+    Menu(u32),
+    /// Sort by this; if it is sorted so already, the other way round.
+    Sort(SortKey),
+    /// To the search box, with its text selected.
+    SearchBox,
+    /// From the search box to the list and back.
+    Switch,
+    /// From the search box into the list, to the first result or on from where it was.
+    IntoList,
+    /// From the list back to the search box.
+    Back,
+    /// The recent searches, below the search box.
+    Recent,
+    /// Enter in the search box: this, with the first result.
+    First(u32),
+    /// Esc in the search box: empties it, or closes the window.
+    Escape,
+    SelectText,
+    DeleteWord,
+}
+
+/// Where a key is pressed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    SearchBox,
+    List,
+    /// In the window, but in neither.
+    Window,
+}
+
+/// What a key does in the window, with these held down: Everything's shortcuts. (None: it is left to the control.)
+fn shortcut(vk: u16, (ctrl, shift, alt): (bool, bool, bool), at: Place) -> Option<Do> {
+    use menu::*;
+    // (Ctrl and Alt together are AltGr, which types characters.)
+    let anywhere = match (ctrl, alt) {
+        (true, false) => match vk {
+            0x31 => Do::Sort(SortKey::Name), // 1
+            0x32 => Do::Sort(SortKey::Path),
+            0x33 => Do::Sort(SortKey::Size),
+            0x34 => Do::Sort(SortKey::Ext),
+            0x36 => Do::Sort(SortKey::Mtime), // (5 is the type, which SearchForm doesn't sort by)
+            0x37 => Do::Sort(SortKey::Ctime),
+            0x38 => Do::Sort(SortKey::Attr),
+            0x30 | VK_NUMPAD0 => Do::Menu(TEXT_NORMAL), // 0
+            VK_ADD | VK_OEM_PLUS => Do::Menu(TEXT_LARGER),
+            VK_SUBTRACT | VK_OEM_MINUS => Do::Menu(TEXT_SMALLER),
+            0x42 => Do::Menu(WORD),         // B
+            0x44 => Do::Menu(ADD_BOOKMARK), // D
+            0x46 => Do::SearchBox,          // F
+            0x48 => Do::Recent,             // H
+            0x49 => Do::Menu(CASE),         // I
+            0x4D => Do::Menu(DIACRITICS),   // M
+            0x50 => Do::Menu(OPTIONS),      // P
+            0x51 => Do::Menu(EXIT),         // Q
+            0x52 => Do::Menu(REGEX),        // R
+            0x53 => Do::Menu(EXPORT),       // S
+            0x54 => Do::Menu(ON_TOP),       // T
+            0x55 => Do::Menu(PATH),         // U
+            0x57 => Do::Menu(CLOSE),        // W
+            VK_F1 => Do::Menu(ABOUT),
+            VK_F3 => Do::SearchBox,
+            VK_F5 => Do::Menu(REFRESH),
+            _ => return in_place(vk, (ctrl, shift, alt), at),
+        },
+        (false, true) => match vk {
+            0x44 => Do::SearchBox, // D
+            VK_UP | VK_DOWN => Do::Recent,
+            _ => return in_place(vk, (ctrl, shift, alt), at),
+        },
+        (false, false) => match vk {
+            VK_F1 => Do::Menu(HELP),
+            VK_F3 => Do::SearchBox,
+            VK_F5 => Do::Menu(REFRESH),
+            VK_TAB => Do::Switch,
+            _ => return in_place(vk, (ctrl, shift, alt), at),
+        },
+        _ => return None,
+    };
+    Some(anywhere)
+}
+
+/// What the other keys do in the search box or the list.
+fn in_place(vk: u16, (ctrl, shift, alt): (bool, bool, bool), at: Place) -> Option<Do> {
+    use menu::*;
+    let open = |ours: [u32; 3]| ours[if alt { 2 } else { ctrl as usize }];
+    Some(match (at, vk) {
+        (Place::SearchBox, VK_RETURN) => Do::First(open([ID_OPEN, ID_REVEAL, ID_PROPERTIES])),
+        (Place::SearchBox, VK_DOWN | VK_UP | VK_NEXT | VK_PRIOR) => Do::IntoList,
+        (Place::SearchBox, VK_ESCAPE) => Do::Escape,
+        (Place::SearchBox, VK_BACK) if ctrl => Do::DeleteWord,
+        (Place::SearchBox, 0x41) if ctrl => Do::SelectText, // A
+        (Place::List, VK_RETURN) => Do::Menu(open([OPEN, REVEAL, PROPERTIES])),
+        (Place::List, VK_ESCAPE) => Do::Back,
+        (Place::List, VK_F2) => Do::Menu(RENAME),
+        (Place::List, VK_DELETE) => Do::Menu(if shift { DELETE_FOR_GOOD } else { DELETE }),
+        (Place::List, 0x41) if ctrl => Do::Menu(SELECT_ALL),                                     // A
+        (Place::List, 0x43) if ctrl => Do::Menu(if shift { COPY_PATH } else { COPY_FILES }), // C
+        (Place::List, 0x58) if ctrl => Do::Menu(CUT),                                            // X
+        (Place::List, VK_INSERT) if ctrl => Do::Menu(COPY_FILES),
+        _ => return None,
+    })
+}
+
+/// Handles keys (and the mouse over the list) before the controls see them. True when handled.
 fn pre_translate(msg: &MSG) -> bool {
-    if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN && msg.message != WM_CHAR {
-        return false;
-    }
     let Some((hwnd, edit, list)) = with_app(|a| (a.hwnd, a.edit, a.list)) else { return false };
-    if msg.hwnd != edit && msg.hwnd != list && msg.hwnd != hwnd {
-        return false;
+    let at = match msg.hwnd {
+        h if h == edit => Place::SearchBox,
+        h if h == list => Place::List,
+        h if h == hwnd => Place::Window,
+        _ => return false,
+    };
+    match msg.message {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {}
+        WM_CHAR => {
+            // Typing in the list goes to the search box.
+            if at == Place::List && msg.wParam >= 32 && !key_down(VK_CONTROL) {
+                // SAFETY: plain calls on our windows.
+                unsafe {
+                    SetFocus(edit);
+                    SendMessageW(edit, WM_CHAR, msg.wParam, msg.lParam);
+                }
+                return true;
+            }
+            return false;
+        }
+        WM_MOUSEMOVE if at == Place::List => {
+            let (x, y) = ((msg.lParam & 0xFFFF) as i16 as i32, ((msg.lParam >> 16) & 0xFFFF) as i16 as i32);
+            with_app(|a| a.hover(Some((x, y))));
+            return false;
+        }
+        WM_MOUSELEAVE if at == Place::List => {
+            with_app(|a| a.hover(None));
+            return false;
+        }
+        // (Ctrl and the wheel; the low word are the keys held down.)
+        WM_MOUSEWHEEL if msg.wParam & 0x8 != 0 => {
+            let up = (msg.wParam >> 16) as u16 as i16 > 0;
+            with_app(|a| a.resize_text(if up { 1 } else { -1 }));
+            return true;
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            with_app(|a| a.tip.hide());
+            return false;
+        }
+        _ => return false,
     }
-    let vk = msg.wParam as u16;
-    let ctrl = key_down(VK_CONTROL);
-    let shift = key_down(VK_SHIFT);
-    let alt = key_down(VK_MENU);
-    if msg.message == WM_CHAR {
-        // Typing in the list goes to the search box.
-        if msg.hwnd == list && msg.wParam >= 32 && !ctrl {
+    with_app(|a| a.tip.hide());
+    let held = (key_down(VK_CONTROL), key_down(VK_SHIFT), key_down(VK_MENU));
+    let Some(what) = shortcut(msg.wParam as u16, held, at) else { return false };
+    match what {
+        Do::Menu(id) => run_menu(hwnd, id),
+        Do::Sort(key) => {
+            with_app(|a| a.sort_or_turn(key));
+        }
+        Do::Recent => recent(hwnd),
+        Do::SearchBox => select_text(edit),
+        // SAFETY: a control of our window.
+        Do::Back => _ = unsafe { SetFocus(edit) },
+        Do::Switch if at == Place::List => select_text(edit),
+        Do::Switch | Do::IntoList => {
             // SAFETY: plain calls on our windows.
+            unsafe { SetFocus(list) };
+            if list::send(list, LVM_GETSELECTEDCOUNT, 0, 0) == 0 {
+                // (The row that had the keyboard before, else the first.)
+                let row = list::send(list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize).max(0) as usize;
+                set_state(list, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            } else if what == Do::IntoList {
+                list::send(list, WM_KEYDOWN, msg.wParam, msg.lParam);
+            }
+        }
+        Do::First(id) => {
+            // Not on an earlier search's results: if those are still shown, on this one's once they come.
+            let path = with_app(|a| {
+                if a.settled() {
+                    return a.current_path();
+                }
+                a.pending = Some(id);
+                None
+            })
+            .flatten();
+            if let Some(p) = path {
+                command(hwnd, id, &[p]);
+            }
+        }
+        Do::Escape if text_of(edit).is_empty() => {
+            with_app(|a| a.hide());
+        }
+        // SAFETY: NUL-terminated text.
+        Do::Escape => _ = unsafe { SetWindowTextW(edit, w!("")) },
+        Do::SelectText => _ = list::send(edit, EM_SETSEL, 0, -1),
+        Do::DeleteWord => {
+            let t: Vec<char> = text_of(edit).chars().collect();
+            let (mut start, mut end) = (0u32, 0u32);
+            // SAFETY: out-parameters.
+            unsafe { SendMessageW(edit, EM_GETSEL, &mut start as *mut u32 as usize, &mut end as *mut u32 as isize) };
+            let mut i = (end as usize).min(t.len());
+            while i > 0 && t[i - 1] == ' ' {
+                i -= 1;
+            }
+            while i > 0 && t[i - 1] != ' ' {
+                i -= 1;
+            }
+            // SAFETY: NUL-terminated text.
             unsafe {
-                SetFocus(edit);
-                SendMessageW(edit, WM_CHAR, msg.wParam, msg.lParam);
+                SendMessageW(edit, EM_SETSEL, i, end as isize);
+                SendMessageW(edit, EM_REPLACESEL, 1, w!("") as isize);
             }
-            return true;
-        }
-        return false;
-    }
-    if ctrl && !alt {
-        let toggle = match vk {
-            0x49 => Some(Button::Case),  // I
-            0x42 => Some(Button::Word),  // B
-            0x55 => Some(Button::Path),  // U
-            0x52 => Some(Button::Regex), // R
-            _ => None,
-        };
-        if let Some(b) = toggle {
-            with_app(|a| a.toggle(b));
-            return true;
-        }
-        let cmd = match vk {
-            0x53 => Some(menu::EXPORT),       // S
-            0x57 => Some(menu::CLOSE),        // W
-            0x51 => Some(menu::EXIT),         // Q
-            0x50 => Some(menu::OPTIONS),      // P
-            0x44 => Some(menu::ADD_BOOKMARK), // D
-            0x4D => Some(menu::DIACRITICS),   // M
-            0x70 => Some(menu::ABOUT),        // F1
-            _ => None,
-        };
-        if let Some(c) = cmd {
-            run_menu(hwnd, c);
-            return true;
-        }
-        if vk == 0x41 && msg.hwnd == edit {
-            // Ctrl+A in the search box selects its text.
-            unsafe { SendMessageW(edit, EM_SETSEL, 0, -1) };
-            return true;
-        }
-        if vk == 0x46 {
-            // Ctrl+F: back to the search box
-            unsafe {
-                SetFocus(edit);
-                SendMessageW(edit, EM_SETSEL, 0, -1);
-            }
-            return true;
         }
     }
-    if vk == 0x70 && !ctrl && !alt {
-        run_menu(hwnd, menu::HELP);
-        return true;
+    true
+}
+
+/// The keyboard goes to the search box, whose text is selected.
+fn select_text(edit: HWND) {
+    // SAFETY: plain calls on our control.
+    unsafe {
+        SetFocus(edit);
+        SendMessageW(edit, EM_SETSEL, 0, -1);
     }
-    if vk == VK_F3 {
-        unsafe {
-            SetFocus(edit);
-            SendMessageW(edit, EM_SETSEL, 0, -1);
-        }
-        return true;
-    }
-    if vk == VK_F5 {
-        with_app(|a| a.search());
-        return true;
-    }
-    if msg.hwnd == edit {
-        match vk {
-            VK_DOWN | VK_UP | VK_NEXT | VK_PRIOR => {
-                unsafe {
-                    SetFocus(list);
-                    if list::send(list, windows_sys::Win32::UI::Controls::LVM_GETSELECTEDCOUNT, 0, 0) == 0 {
-                        set_state(list, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-                    } else {
-                        SendMessageW(list, WM_KEYDOWN, msg.wParam, msg.lParam);
-                    }
-                }
-                return true;
-            }
-            VK_RETURN => {
-                let id = if alt { ID_PROPERTIES } else if ctrl { ID_REVEAL } else { ID_OPEN };
-                // Not on an earlier search's results: if those are still shown, on this one's once they come.
-                let path = with_app(|a| {
-                    if a.settled() {
-                        return a.current_path();
-                    }
-                    a.pending = Some(id);
-                    None
-                })
-                .flatten();
-                if let Some(p) = path {
-                    command(hwnd, id, &[p]);
-                }
-                return true;
-            }
-            VK_ESCAPE => {
-                if text_of(edit).is_empty() {
-                    with_app(|a| a.hide());
-                } else {
-                    unsafe { SetWindowTextW(edit, w!("")) };
-                }
-                return true;
-            }
-            VK_BACK if ctrl => {
-                // Delete the word before the caret.
-                let t: Vec<char> = text_of(edit).chars().collect();
-                let mut start = 0u32;
-                let mut end = 0u32;
-                unsafe { SendMessageW(edit, EM_GETSEL, &mut start as *mut u32 as usize, &mut end as *mut u32 as isize) };
-                let mut i = (end as usize).min(t.len());
-                while i > 0 && t[i - 1] == ' ' {
-                    i -= 1;
-                }
-                while i > 0 && t[i - 1] != ' ' {
-                    i -= 1;
-                }
-                unsafe {
-                    SendMessageW(edit, EM_SETSEL, i, end as isize);
-                    SendMessageW(edit, EM_REPLACESEL, 1, w!("") as isize);
-                }
-                return true;
-            }
-            _ => return false,
+}
+
+/// The recent searches to choose from, below the search box.
+fn recent(hwnd: HWND) {
+    let Some((mut at, items)) = with_app(|a| {
+        let items = a.settings.history.iter().take(20).enumerate().map(|(i, h)| (menu::HISTORY + i as u32, menu::shorten(h), false)).collect::<Vec<_>>();
+        (POINT { x: a.edit_frame.left, y: a.edit_frame.bottom }, items)
+    }) else {
+        return;
+    };
+    if !items.is_empty() {
+        // SAFETY: our window, a point of our own.
+        unsafe { windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut at) };
+        let id = track(hwnd, popup(&items), at.x, at.y);
+        if id != 0 {
+            run_menu(hwnd, id);
         }
     }
-    if msg.hwnd == list {
-        let paths = || with_app(|a| a.selected_paths()).unwrap_or_default();
-        match vk {
-            VK_RETURN => {
-                command(hwnd, if alt { ID_PROPERTIES } else if ctrl { ID_REVEAL } else { ID_OPEN }, &paths());
-                return true;
-            }
-            VK_DELETE => {
-                recycle(hwnd, &paths());
-                return true;
-            }
-            0x43 if ctrl => {
-                let p = paths();
-                command(hwnd, if shift { ID_COPY_PATH } else { ID_COPY_FILES }, &p);
-                return true;
-            }
-            0x41 if ctrl => {
-                set_state(list, usize::MAX, LVIS_SELECTED, LVIS_SELECTED);
-                return true;
-            }
-            VK_F2 => {
-                command(hwnd, ID_RENAME, &paths());
-                return true;
-            }
-            VK_ESCAPE => {
-                unsafe { SetFocus(edit) };
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 fn button_at(x: i32, y: i32) -> Option<Button> {
@@ -1389,15 +1711,20 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             Some(0)
         }
         WM_SIZE => {
-            if wparam as u32 != SIZE_MINIMIZED {
-                with_app(|a| a.layout());
-            }
+            let minimized = wparam as u32 == SIZE_MINIMIZED;
+            with_app(|a| {
+                if !minimized {
+                    a.layout();
+                }
+                a.set_minimized(minimized);
+            });
             Some(0)
         }
         WM_GETMINMAXINFO => {
             // SAFETY: lparam is a MINMAXINFO for this message.
             let mm = unsafe { &mut *(lparam as *mut MINMAXINFO) };
-            mm.ptMinTrackSize = POINT { x: 420, y: 240 };
+            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+            mm.ptMinTrackSize = POINT { x: 420 * dpi / 96, y: 240 * dpi / 96 };
             Some(0)
         }
         WM_PAINT => {
@@ -1515,28 +1842,27 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             match wparam {
                 TIMER_RESEARCH => {
                     unsafe { KillTimer(hwnd, TIMER_RESEARCH) };
-                    with_app(|a| {
-                        // Not between the two clicks of a double-click: the second would open what moved there.
-                        let double = std::time::Duration::from_millis(unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
-                        if let Some(left) = a.clicked.and_then(|t| double.checked_sub(t.elapsed())) {
-                            unsafe { SetTimer(hwnd, TIMER_RESEARCH, left.as_millis() as u32 + 1, None) };
-                            return;
-                        }
-                        a.refresh_armed = false;
-                        if a.visible {
-                            a.submit(true);
-                        } else {
-                            a.stale = true;
-                        }
-                    });
+                    with_app(|a| a.refresh());
                 }
                 TIMER_STATUS => {
                     let busy = with_app(|a| {
                         a.invalidate_status();
                         let s = a.engine.status();
-                        let tip = if s.indexing.is_empty() { "SearchForm".to_string() } else { "SearchForm (indexing…)".to_string() };
-                        if a.tray {
-                            tray::set_tip(a.hwnd, &tip);
+                        let tip = if s.stopped {
+                            "SearchForm (stopped after an error: please start it again)"
+                        } else if !s.indexing.is_empty() {
+                            "SearchForm (indexing…)"
+                        } else {
+                            "SearchForm"
+                        };
+                        // (Explorer is only asked if that changes something.)
+                        if a.tray && std::mem::replace(&mut a.tray_tip, tip) != tip {
+                            tray::set_tip(a.hwnd, tip);
+                        }
+                        let away: Vec<String> = s.away.into_iter().map(|d| d.0).collect();
+                        if a.away != away {
+                            a.away = away;
+                            unsafe { InvalidateRect(a.list, std::ptr::null(), 0) };
                         }
                         !s.loaded || !s.indexing.is_empty()
                     })
@@ -1547,13 +1873,17 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
                 }
                 TIMER_TRAY => {
                     let done = with_app(|a| {
-                        a.tray = tray::add(a.hwnd, "SearchForm");
+                        a.tray = tray::add(a.hwnd, a.tray_tip);
                         a.tray
                     })
                     .unwrap_or(true);
                     if done {
                         unsafe { KillTimer(hwnd, TIMER_TRAY) };
                     }
+                }
+                TIMER_TIP => {
+                    unsafe { KillTimer(hwnd, TIMER_TIP) };
+                    with_app(|a| a.show_tip());
                 }
                 crate::update::TIMER_UPDATE => crate::update::on_timer(hwnd),
                 _ => {}
@@ -1573,6 +1903,10 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             if let Some((id, p)) = ready {
                 command(hwnd, id, &[p]);
             }
+            Some(0)
+        }
+        WM_FIT => {
+            with_app(|a| a.fit_column(wparam));
             Some(0)
         }
         WM_TELL => {
@@ -1595,17 +1929,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
         }
         WM_ENGINE => {
             with_app(|a| {
-                // The index changed: show it, but never spend more than about 2.5% of the time re-searching (a
-                // search costing 20 ms waits 800 ms), and only every few seconds while the window is in the back.
-                if a.visible && !a.refresh_armed {
-                    let took = a.results.took.as_millis() as u32;
-                    let front = unsafe { GetForegroundWindow() } == a.hwnd;
-                    let delay = if front { (took * 40).clamp(500, 3000) } else { 3000 };
-                    a.refresh_armed = true;
-                    unsafe { SetTimer(hwnd, TIMER_RESEARCH, delay, None) };
-                } else if !a.visible {
-                    a.stale = true;
-                }
+                a.changed();
                 unsafe { SetTimer(hwnd, TIMER_STATUS, 1000, None) };
                 a.invalidate_status();
             });
@@ -1673,10 +1997,22 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             Some(0)
         }
         WM_ACTIVATE => {
-            if wparam & 0xFFFF != 0 {
-                with_app(|a| unsafe {
-                    SetFocus(a.edit);
-                });
+            let (active, minimized) = (wparam & 0xFFFF != 0, wparam >> 16 & 0xFFFF != 0);
+            // The keyboard goes back to where it was: after a question about a file, or a look at another window, someone
+            // working in the list goes on there.
+            let focus = with_app(|a| {
+                if !active {
+                    // SAFETY: plain calls.
+                    let now = unsafe { GetFocus() };
+                    let in_list = now == a.list || unsafe { IsChild(a.list, now) } != 0; // (a name being edited is in it)
+                    a.focus = if in_list { a.list } else { a.edit };
+                    a.hover(None);
+                }
+                a.focus
+            });
+            if let Some(focus) = focus.filter(|_| active && !minimized) {
+                // SAFETY: a control of our window.
+                unsafe { SetFocus(focus) };
             }
             Some(0)
         }
@@ -1735,7 +2071,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
             let tb = with_app(|a| a.taskbar_created).unwrap_or(0);
             if m == tb && tb != 0 {
                 // Explorer restarted: the tray icon must be added again.
-                with_app(|a| a.tray = tray::add(a.hwnd, "SearchForm"));
+                with_app(|a| a.tray = tray::add(a.hwnd, a.tray_tip));
                 return Some(0);
             }
             None
@@ -1746,6 +2082,12 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESUL
 fn on_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
     // SAFETY: WM_NOTIFY carries an NMHDR (or a structure starting with one).
     let h = unsafe { &*(lparam as *const NMHDR) };
+    if matches!(h.code, HDN_DIVIDERDBLCLICKW | HDN_DIVIDERDBLCLICKA) {
+        // (By way of the list, which gives the column a width of its own first.)
+        // SAFETY: NMHEADERW for these codes.
+        unsafe { PostMessageW(hwnd, WM_FIT, (*(lparam as *const NMHEADERW)).iItem.max(0) as usize, 0) };
+        return None;
+    }
     let list = with_app(|a| a.list)?;
     if h.hwndFrom != list {
         return None;
@@ -1755,21 +2097,10 @@ fn on_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
             let app = app.try_borrow().ok()?;
             let a = app.as_ref()?;
             let idx = a.engine.index.read().unwrap_or_else(|p| p.into_inner());
-            let p = list::Paint {
-                list: a.list,
-                notify: a.hwnd,
-                cols: &a.cols,
-                ids: &a.results.ids,
-                epoch: a.results.epoch,
-                highlights: &a.results.highlights,
-                theme: &a.theme,
-                metrics: &a.metrics,
-                index: &idx,
-            };
-            Some(list::custom_draw(&p, lparam))
+            Some(list::custom_draw(&a.painter(&idx), lparam))
         }),
         LVN_GETDISPINFOW => {
-            // Accessibility and tooltips ask for the name.
+            // Screen readers ask for what the columns say.
             // SAFETY: the list view sends NMLVDISPINFOW with this code.
             let info = unsafe { &mut *(lparam as *mut NMLVDISPINFOW) };
             thread_local! { static BUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) }; }
@@ -1779,11 +2110,7 @@ fn on_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
                 if idx.epoch != a.results.epoch || id as usize >= idx.len() {
                     return None;
                 }
-                Some(match info.item.iSubItem {
-                    0 => searchform::index::wtf8_lossy(idx.name(id)),
-                    1 => idx.parent_path(id),
-                    _ => String::new(),
-                })
+                Some(list::text(&idx, id, *a.cols.get(info.item.iSubItem.max(0) as usize)?))
             })
             .flatten()
             .unwrap_or_default();
@@ -1819,20 +2146,43 @@ fn on_notify(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
             // SAFETY: NMLISTVIEW for this code.
             let col = unsafe { &*(lparam as *const NMLISTVIEW) }.iSubItem.max(0) as usize;
             with_app(|a| {
-                let Some(key) = a.cols.get(col).map(|c| c.sort()) else { return };
-                let desc = if a.settings.sort == key { !a.settings.sort_desc } else { key.descending_first() };
-                a.set_sort(key, desc);
+                if let Some(key) = a.cols.get(col).map(|c| c.sort()) {
+                    a.sort_or_turn(key);
+                }
             });
             Some(0)
         }
         LVN_ITEMACTIVATE => {
-            let paths = with_app(|a| a.selected_paths()).unwrap_or_default();
-            command(hwnd, if key_down(VK_CONTROL) { ID_REVEAL } else { ID_OPEN }, &paths);
+            // SAFETY: NMITEMACTIVATE for this code.
+            let column = unsafe { &*(lparam as *const NMITEMACTIVATE) }.iSubItem.max(0) as usize;
+            let (paths, on_path) = with_app(|a| (a.selected_paths(), a.cols.get(column) == Some(&list::Col::Path))).unwrap_or_default();
+            // (In the Path column: the folder it is in, as in Everything.)
+            command(hwnd, if on_path || key_down(VK_CONTROL) { ID_REVEAL } else { ID_OPEN }, &paths);
             Some(0)
         }
-        LVN_ITEMCHANGED => {
-            with_app(|a| a.invalidate_status());
+        LVN_ITEMCHANGED | LVN_ODSTATECHANGED => {
+            with_app(|a| {
+                a.selected_size.set(None);
+                a.invalidate_status();
+            });
             Some(0)
+        }
+        // Selected rows look different while the keyboard is elsewhere.
+        NM_SETFOCUS | NM_KILLFOCUS => {
+            // SAFETY: the list.
+            unsafe { InvalidateRect(list, std::ptr::null(), 0) };
+            None
+        }
+        LVN_ENDSCROLL => {
+            // Another row is under the mouse now.
+            let mut pt = POINT::default();
+            // SAFETY: plain calls with a point of our own.
+            let over = unsafe { GetCursorPos(&mut pt) != 0 && WindowFromPoint(pt) == list && windows_sys::Win32::Graphics::Gdi::ScreenToClient(list, &mut pt) != 0 };
+            with_app(|a| {
+                a.hover(None);
+                a.hover(over.then_some((pt.x, pt.y)));
+            });
+            None
         }
         LVN_BEGINDRAG => {
             let paths = with_app(|a| a.selected_paths()).unwrap_or_default();
@@ -1912,7 +2262,7 @@ pub fn run(start: Start) -> i32 {
         return 1;
     }
     let dpi = unsafe { GetDpiForWindow(hwnd) };
-    let metrics = Metrics::create(dpi);
+    let metrics = Metrics::create(dpi, settings.text_size);
     let theme = Theme::light();
 
     // The search box.
@@ -1980,10 +2330,18 @@ pub fn run(start: Start) -> i32 {
         edit_frame: RECT::default(),
         status: RECT::default(),
         tray: false,
+        tray_tip: "SearchForm",
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         visible: false,
+        minimized: false,
         stale: true,
         refresh_armed: false,
+        focus: edit,
+        hot_row: None,
+        over: None,
+        tip: tip::Tip::new(hwnd),
+        selected_size: Default::default(),
+        away: Vec::new(),
         clicked: None,
         pending: None,
         renaming: None,
@@ -2002,6 +2360,9 @@ pub fn run(start: Start) -> i32 {
             unsafe { SetTimer(hwnd, TIMER_TRAY, 2000, None) };
         }
         a.register_hotkey();
+        if a.settings.on_top {
+            a.set_on_top(true);
+        }
         unsafe { SetTimer(hwnd, TIMER_STATUS, 1000, None) };
         if let Some(q) = &start.search {
             let w = wide(q);
@@ -2049,4 +2410,87 @@ pub fn run(start: Start) -> i32 {
     win::log(&format!("exit (saved in {:.1?})", t.elapsed()));
     crate::update::run_installer();
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use menu::*;
+
+    #[test]
+    fn what_keys_do() {
+        const NONE: (bool, bool, bool) = (false, false, false);
+        const CTRL: (bool, bool, bool) = (true, false, false);
+        const SHIFT: (bool, bool, bool) = (false, true, false);
+        const ALT: (bool, bool, bool) = (false, false, true);
+        const CTRL_SHIFT: (bool, bool, bool) = (true, true, false);
+        let key = |c: char| c as u16;
+        // The same wherever the keyboard is.
+        for at in [Place::SearchBox, Place::List, Place::Window] {
+            for (vk, held, what) in [
+                (key('1'), CTRL, Do::Sort(SortKey::Name)),
+                (key('2'), CTRL, Do::Sort(SortKey::Path)),
+                (key('3'), CTRL, Do::Sort(SortKey::Size)),
+                (key('4'), CTRL, Do::Sort(SortKey::Ext)),
+                (key('6'), CTRL, Do::Sort(SortKey::Mtime)),
+                (key('7'), CTRL, Do::Sort(SortKey::Ctime)),
+                (key('8'), CTRL, Do::Sort(SortKey::Attr)),
+                (key('T'), CTRL, Do::Menu(ON_TOP)),
+                (key('H'), CTRL, Do::Recent),
+                (VK_UP, ALT, Do::Recent),
+                (VK_DOWN, ALT, Do::Recent),
+                (key('D'), ALT, Do::SearchBox),
+                (key('F'), CTRL, Do::SearchBox),
+                (VK_F3, NONE, Do::SearchBox),
+                (VK_F5, NONE, Do::Menu(REFRESH)),
+                (VK_F1, NONE, Do::Menu(HELP)),
+                (VK_F1, CTRL, Do::Menu(ABOUT)),
+                (VK_ADD, CTRL, Do::Menu(TEXT_LARGER)),
+                (VK_OEM_PLUS, CTRL_SHIFT, Do::Menu(TEXT_LARGER)),
+                (VK_OEM_MINUS, CTRL, Do::Menu(TEXT_SMALLER)),
+                (key('0'), CTRL, Do::Menu(TEXT_NORMAL)),
+                (key('R'), CTRL, Do::Menu(REGEX)),
+                (key('W'), CTRL, Do::Menu(CLOSE)),
+                (VK_TAB, NONE, Do::Switch),
+                (VK_TAB, SHIFT, Do::Switch),
+            ] {
+                assert_eq!(shortcut(vk, held, at), Some(what), "{vk:#x} {held:?} {at:?}");
+            }
+            // AltGr types; so do letters alone. Alt+F4 and the menu bar's keys are Windows'.
+            for (vk, held) in [(key('Q'), (true, false, true)), (key('2'), (true, false, true)), (key('T'), NONE), (0x73, ALT), (key('F'), ALT), (VK_TAB, ALT), (VK_TAB, CTRL)] {
+                assert_eq!(shortcut(vk, held, at), None, "{vk:#x} {held:?} {at:?}");
+            }
+        }
+        // Files in the list, text in the search box.
+        for (vk, held, list, search_box) in [
+            (key('C'), CTRL, Some(Do::Menu(COPY_FILES)), None),
+            (VK_INSERT, CTRL, Some(Do::Menu(COPY_FILES)), None),
+            (key('C'), CTRL_SHIFT, Some(Do::Menu(COPY_PATH)), None),
+            (key('X'), CTRL, Some(Do::Menu(CUT)), None),
+            (key('A'), CTRL, Some(Do::Menu(SELECT_ALL)), Some(Do::SelectText)),
+            (VK_DELETE, NONE, Some(Do::Menu(DELETE)), None),
+            (VK_DELETE, SHIFT, Some(Do::Menu(DELETE_FOR_GOOD)), None),
+            (VK_F2, NONE, Some(Do::Menu(RENAME)), None),
+            (VK_RETURN, NONE, Some(Do::Menu(OPEN)), Some(Do::First(ID_OPEN))),
+            (VK_RETURN, CTRL, Some(Do::Menu(REVEAL)), Some(Do::First(ID_REVEAL))),
+            (VK_RETURN, ALT, Some(Do::Menu(PROPERTIES)), Some(Do::First(ID_PROPERTIES))),
+            (VK_ESCAPE, NONE, Some(Do::Back), Some(Do::Escape)),
+            (VK_DOWN, NONE, None, Some(Do::IntoList)),
+            (VK_BACK, CTRL, None, Some(Do::DeleteWord)),
+            (VK_BACK, NONE, None, None),
+        ] {
+            assert_eq!([Place::List, Place::SearchBox, Place::Window].map(|at| shortcut(vk, held, at)), [list, search_box, None], "{vk:#x} {held:?}");
+        }
+    }
+
+    #[test]
+    fn how_often_it_refreshes() {
+        let delay = |ms, front| refresh_delay(Duration::from_millis(ms), front);
+        assert_eq!([delay(0, true), delay(20, true), delay(500, true)], [500, 800, 3000]);
+        assert_eq!([delay(5, false), delay(30, false), delay(9000, false)], [3000, 6000, 30_000]);
+        // SAFETY: a window of the desktop, which nothing covers for long, and one that shows nowhere.
+        let hidden = unsafe { CreateWindowExW(0, w!("STATIC"), w!(""), WS_POPUP, -32000, -32000, 50, 50, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+        assert!(covered(hidden));
+        unsafe { DestroyWindow(hidden) };
+    }
 }

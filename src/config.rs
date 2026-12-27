@@ -32,6 +32,10 @@ pub struct Settings {
     pub columns: Vec<(Col, i32)>,
     /// x, y, width, height (physical pixels), maximized.
     pub window: Option<(i32, i32, i32, i32, bool)>,
+    /// The window stays above others.
+    pub on_top: bool,
+    /// The size of the window's text, in percent of Windows' own.
+    pub text_size: i32,
     pub filter: usize,
     pub index: Options,
     /// Recent searches, newest first.
@@ -39,6 +43,9 @@ pub struct Settings {
     /// Saved searches: (name, search).
     pub bookmarks: Vec<(String, String)>,
 }
+
+/// The sizes of the text to choose from, in percent.
+pub const TEXT_SIZES: [i32; 9] = [80, 90, 100, 110, 125, 150, 175, 200, 250];
 
 impl Default for Settings {
     fn default() -> Settings {
@@ -57,6 +64,8 @@ impl Default for Settings {
             sort_desc: false,
             columns: [Col::Name, Col::Path, Col::Size, Col::Mtime].iter().map(|c| (*c, c.width())).collect(),
             window: None,
+            on_top: false,
+            text_size: 100,
             filter: 0,
             index: Options::default(),
             history: Vec::new(),
@@ -157,6 +166,8 @@ impl Settings {
                         s.window = Some((p[0], p[1], p[2], p[3], p[4] != 0));
                     }
                 }
+                "on_top" => s.on_top = flag(v),
+                "text_size" => s.text_size = v.parse().map_or(100, |v: i32| v.clamp(TEXT_SIZES[0], TEXT_SIZES[TEXT_SIZES.len() - 1])),
                 "filter" => s.filter = v.parse().unwrap_or(0),
                 "skip" => s.index.skip = list(v),
                 "folders" => s.index.folders = list(v),
@@ -194,6 +205,8 @@ impl Settings {
         if let Some((x, y, w, h, m)) = self.window {
             put("window", format!("{x},{y},{w},{h},{}", m as i32));
         }
+        put("on_top", b(self.on_top).into());
+        put("text_size", self.text_size.to_string());
         put("filter", self.filter.to_string());
         put("skip", joined(&self.index.skip));
         put("folders", joined(&self.index.folders));
@@ -237,6 +250,8 @@ mod tests {
             match_diacritics: true,
             columns: vec![(Col::Name, 100), (Col::Size, 80), (Col::Attr, 70), (Col::Ctime, 120)],
             window: Some((10, 20, 900, 600, false)),
+            on_top: true,
+            text_size: 125,
             history: vec!["foo bar".into(), "ext:jpg".into()],
             bookmarks: vec![("Pictures".into(), "pic: size:>1mb".into()), ("x".into(), "a|b".into())],
             ..Default::default()
@@ -244,6 +259,7 @@ mod tests {
         s.index.skip = vec!["E:".into()];
         s.index.exclude = vec![r"C:\Windows\WinSxS".into(), r"D:\tmp".into(), r"D:\a;b".into()];
         assert_eq!(Settings::parse(&s.render()), s);
+        assert_eq!((Settings::parse("text_size = 9999").text_size, Settings::parse("text_size = big").text_size), (250, 100));
         assert_eq!(Settings::parse("exclude = C:\\a;D:\\b").index.exclude, [r"C:\a", r"D:\b"], "as saved before 0.1.0.2");
         assert_eq!(Settings::parse("garbage\nsort = nonsense\ncolumns = x"), Settings { columns: vec![(Col::Name, 260)], ..Settings::default() });
         // Saved by other editors.

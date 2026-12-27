@@ -154,6 +154,8 @@ pub struct Results {
     pub changes: u64,
     pub error: Option<String>,
     pub highlights: Vec<Text>,
+    /// The regular expressions among those that are about names.
+    pub regexes: Vec<regex::bytes::Regex>,
     pub took: Duration,
 }
 
@@ -445,6 +447,7 @@ impl Engine {
                 Ok(hits) => {
                     r.ids = sort::ordered_for_search(&idx, &hits, q.sort, q.desc);
                     node.highlights(&mut r.highlights);
+                    r.regexes = eval::regexes(&r.highlights);
                 }
                 Err(e) => r.error = Some(e),
             }

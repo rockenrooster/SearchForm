@@ -24,6 +24,10 @@ pub struct Theme {
     pub hover: u32,
     pub highlight: u32,
     pub highlight_text: u32,
+    /// Selected rows while the keyboard isn't in the list (with plain text on them).
+    pub selected: u32,
+    /// Files on drives that aren't there now.
+    pub away: u32,
     /// Matched text in results.
     pub matched: u32,
     pub error: u32,
@@ -41,9 +45,11 @@ impl Theme {
                 fore: rgb(20, 20, 20),
                 dim: rgb(95, 95, 95),
                 border: rgb(204, 204, 204),
-                hover: rgb(229, 241, 251),
+                hover: rgb(204, 232, 255),
                 highlight: GetSysColor(COLOR_HIGHLIGHT),
                 highlight_text: GetSysColor(COLOR_HIGHLIGHTTEXT),
+                selected: rgb(213, 213, 213),
+                away: rgb(118, 118, 118),
                 matched: rgb(0, 90, 180),
                 error: rgb(180, 30, 30),
                 panel_brush: CreateSolidBrush(panel),
@@ -74,10 +80,12 @@ pub fn style_control(hwnd: HWND, style: Style) {
     unsafe { SetWindowTheme(hwnd, name, std::ptr::null()) };
 }
 
-/// Fonts and sizes at one DPI.
+/// Fonts and sizes at one DPI, with the text larger or smaller than Windows' own as the user likes it.
 #[derive(Clone, Copy)]
 pub struct Metrics {
     pub dpi: u32,
+    /// The size of the text, in percent.
+    zoom: i32,
     pub font: HFONT,
     pub bold: HFONT,
     /// The search box's font (a little larger).
@@ -87,7 +95,7 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub fn create(dpi: u32) -> Metrics {
+    pub fn create(dpi: u32, zoom: i32) -> Metrics {
         let dpi = dpi.max(96);
         let mut m: NONCLIENTMETRICSW = unsafe { std::mem::zeroed() };
         m.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
@@ -105,7 +113,7 @@ impl Metrics {
         base.lfWeight = FW_NORMAL as i32;
         let make = |tenths: i32, bold: bool| {
             let mut f = base;
-            f.lfHeight = (base.lfHeight * tenths - if base.lfHeight < 0 { 45 } else { -45 }) / 90;
+            f.lfHeight = (base.lfHeight * tenths * zoom - if base.lfHeight < 0 { 4500 } else { -4500 }) / 9000;
             f.lfWeight = if bold { FW_BOLD as i32 } else { FW_NORMAL as i32 };
             // SAFETY: a filled-in LOGFONTW; deleted in `destroy`.
             unsafe { CreateFontIndirectW(&f) }
@@ -122,7 +130,7 @@ impl Metrics {
             }
             t.tmHeight.max(1)
         };
-        let out = Metrics { dpi, font, bold, big, line: line(font), big_line: line(big) };
+        let out = Metrics { dpi, zoom, font, bold, big, line: line(font), big_line: line(big) };
         unsafe { ReleaseDC(std::ptr::null_mut(), screen) };
         out
     }
@@ -137,5 +145,10 @@ impl Metrics {
     /// A size at 100% scaling, in pixels at this DPI.
     pub fn px(&self, v: i32) -> i32 {
         (v * self.dpi as i32 + 48) / 96
+    }
+
+    /// The same for something that holds text, which is wider with larger text.
+    pub fn text_px(&self, v: i32) -> i32 {
+        self.px(v * self.zoom.max(100) / 100)
     }
 }

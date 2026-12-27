@@ -1,5 +1,5 @@
-//! Options: a small window painted by hand (toggles and buttons with clear hover and pressed states, light or
-//! dark), plus two edit boxes for folder lists. Changes apply on OK.
+//! Options: a small window painted by hand (toggles and buttons with clear hover, pressed and focus states), plus two edit
+//! boxes for folder lists. Everything in it can be reached with Tab. Changes apply on OK.
 
 use std::cell::RefCell;
 
@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU,
-    VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB,
+    VK_RETURN, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -26,7 +26,7 @@ use windows_sys::w;
 use super::theme::{Metrics, Style, Theme, style_control};
 use super::with_app;
 use searchform::fs::volumes;
-use searchform::win::{self, wide};
+use searchform::win::{self, thousands, wide};
 
 const CLASS: &str = "SearchForm.Options";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -41,6 +41,8 @@ enum Id {
     Explorer,
     Removable,
     Drive(usize),
+    /// One that isn't there now, but is in the index.
+    Away(usize),
     Hotkey,
     Service,
     CheckNow,
@@ -66,11 +68,34 @@ struct Item {
     rect: RECT,
 }
 
+/// What the keyboard is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Focus {
+    Item(Id),
+    Folders,
+    Exclude,
+}
+
+/// Where Tab goes from `now`, or Shift+Tab (`back`): through all of it in the order on screen (the edit boxes come after
+/// the drives and the service).
+fn next_stop(items: &[Item], now: Focus, back: bool) -> Focus {
+    let ids: Vec<Focus> = items.iter().filter_map(|it| it.id).map(Focus::Item).collect();
+    let (above, below) = ids.split_at(ids.iter().position(|f| *f == Focus::Item(Id::Rebuild)).unwrap_or(ids.len()));
+    let stops = [above, &[Focus::Folders, Focus::Exclude], below].concat();
+    let at = stops.iter().position(|f| *f == now).unwrap_or(0);
+    stops[(at + if back { stops.len() - 1 } else { 1 }) % stops.len()]
+}
+
 struct State {
     hwnd: HWND,
     owner: HWND,
     items: Vec<Item>,
     drives: Vec<String>,
+    /// See [`Id::Away`].
+    away: Vec<(String, u64)>,
+    focus: Focus,
+    /// The keyboard is used: what it is on is framed.
+    keys: bool,
     folders: HWND,
     exclude: HWND,
     hot: Option<Id>,
@@ -234,7 +259,7 @@ pub fn open(owner: HWND) {
     };
     unsafe { RegisterClassExW(&wc) };
     let dpi = unsafe { GetDpiForWindow(owner) };
-    let metrics = Metrics::create(dpi);
+    let metrics = Metrics::create(dpi, 100);
     let theme = Theme::light();
     let (w, h) = (metrics.px(600), metrics.px(720));
     // Over the main window where it is when restored (a minimized window's rectangle is off every screen).
@@ -274,11 +299,17 @@ pub fn open(owner: HWND) {
     let folders = edit(&settings.index.folders.join("\r\n"));
     let exclude = edit(&settings.index.exclude.join("\r\n"));
     let drives = describe_drives(&settings.index.skip, true);
+    let mut away = with_app(|a| a.engine.status().away).unwrap_or_default();
+    away.retain(|a| !drives.iter().any(|d| d.0 == a.0)); // (one that is only busy)
+    away.sort();
     let mut st = State {
         hwnd,
         owner,
         items: Vec::new(),
         drives: drives.iter().map(|d| d.0.clone()).collect(),
+        away,
+        focus: Focus::Item(Id::StartWithWindows),
+        keys: false,
         folders,
         exclude,
         hot: None,
@@ -356,6 +387,10 @@ fn build(st: &mut State, s: &crate::config::Settings, drives: &[(String, String,
     for (i, (letter, what, on)) in drives.iter().enumerate() {
         push(&mut items, Some(Id::Drive(i)), Kind::Check(*on), format!("{letter}   {what}"), row, &mut y);
     }
+    for (i, (letter, n)) in st.away.iter().enumerate() {
+        let text = format!("{letter}   not connected now; {} {} still in the index (untick to take out)", thousands(*n), if *n == 1 { "object" } else { "objects" });
+        push(&mut items, Some(Id::Away(i)), Kind::Check(true), text, row, &mut y);
+    }
     push(&mut items, Some(Id::Removable), Kind::Check(s.index.removable), "Index removable drives too".into(), row, &mut y);
     y += m.px(4);
     let (note, button) = if crate::service::outdated() {
@@ -385,8 +420,8 @@ fn build(st: &mut State, s: &crate::config::Settings, drives: &[(String, String,
     items.push(Item { id: Some(Id::Rebuild), kind: Kind::Button, text: "Rebuild the index".into(), rect: RECT { left: pad, top: y, right: pad + bw, bottom: y + bh } });
     items.push(Item { id: Some(Id::CheckNow), kind: Kind::Button, text: "Check for updates".into(), rect: RECT { left: pad + bw + m.px(8), top: y, right: pad + 2 * bw + m.px(8), bottom: y + bh } });
     let right = c.right - pad;
-    items.push(Item { id: Some(Id::Cancel), kind: Kind::Button, text: "Cancel".into(), rect: RECT { left: right - m.px(90), top: y, right, bottom: y + bh } });
     items.push(Item { id: Some(Id::Ok), kind: Kind::Button, text: "OK".into(), rect: RECT { left: right - m.px(188), top: y, right: right - m.px(98), bottom: y + bh } });
+    items.push(Item { id: Some(Id::Cancel), kind: Kind::Button, text: "Cancel".into(), rect: RECT { left: right - m.px(90), top: y, right, bottom: y + bh } });
     y += bh + pad;
     st.items = items;
     // Fit the window's height to the content.
@@ -480,6 +515,12 @@ fn paint(st: &State, hdc: HDC) {
                 text(hdc, &tr, &s, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             }
         }
+        if st.keys && it.id.is_some_and(|id| st.focus == Focus::Item(id)) {
+            // Around it, two pixels wide: a hovered button's own frame is one.
+            for d in [m.px(2), m.px(2) - 1] {
+                super::frame(hdc, &RECT { left: it.rect.left - d, top: it.rect.top - d, right: it.rect.right + d, bottom: it.rect.bottom + d }, t.fore);
+            }
+        }
     }
 }
 
@@ -518,6 +559,7 @@ fn close(apply: bool) {
         if checked(&st, Id::Explorer) != in_explorer_menu() {
             set_in_explorer_menu(checked(&st, Id::Explorer));
         }
+        let forget: Vec<String> = st.away.iter().enumerate().filter(|(i, _)| !checked(&st, Id::Away(*i))).map(|(_, a)| a.0.clone()).collect();
         let (background, updates, ipc, hotkey) = (checked(&st, Id::Background), checked(&st, Id::Updates), checked(&st, Id::Ipc), st.hotkey);
         let mut taken = false;
         with_app(|a| {
@@ -531,6 +573,9 @@ fn close(apply: bool) {
             if a.settings.index != index {
                 a.settings.index = index.clone();
                 a.engine.reconfigure(index);
+            }
+            if !forget.is_empty() {
+                a.engine.forget(&forget);
             }
             a.settings.save();
         });
@@ -555,10 +600,7 @@ fn click(id: Id) {
         Id::Hotkey => {
             with(|s| {
                 s.recording = true;
-                unsafe {
-                    SetFocus(s.hwnd);
-                    InvalidateRect(s.hwnd, std::ptr::null(), 0);
-                }
+                unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) };
             });
         }
         Id::Rebuild => {
@@ -605,7 +647,25 @@ fn click(id: Id) {
     }
 }
 
-/// Keys for the options window (the hotkey recorder; Enter and Esc). True when handled.
+/// Puts the keyboard on something.
+fn set_focus(to: Focus) {
+    let control = with(|s| {
+        s.focus = to;
+        // SAFETY: our window.
+        unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) };
+        match to {
+            Focus::Item(_) => s.hwnd,
+            Focus::Folders => s.folders,
+            Focus::Exclude => s.exclude,
+        }
+    });
+    if let Some(h) = control {
+        // SAFETY: our window or a control of it.
+        unsafe { SetFocus(h) };
+    }
+}
+
+/// Keys for the options window (the hotkey recorder; Tab, Space, Enter and Esc). True when handled.
 pub fn dialog_message(msg: &MSG) -> bool {
     let Some((hwnd, recording, edits)) = with(|s| (s.hwnd, s.recording, [s.folders, s.exclude])) else { return false };
     if msg.hwnd != hwnd && !edits.contains(&msg.hwnd) {
@@ -653,14 +713,26 @@ pub fn dialog_message(msg: &MSG) -> bool {
             close(false);
             true
         }
-        VK_RETURN if msg.hwnd == hwnd => {
-            close(true);
+        VK_RETURN | VK_SPACE if msg.hwnd == hwnd => {
+            // What the keyboard is on, if it shows. (Enter elsewhere is OK, and in the edit boxes a new line.)
+            let on = with(|s| s.items.iter().find(|it| s.keys && it.id.is_some_and(|id| s.focus == Focus::Item(id))).cloned()).flatten();
+            match on {
+                Some(Item { id: Some(id), kind: Kind::Button, .. }) => click(id),
+                Some(Item { id: Some(id), .. }) if vk == VK_SPACE => click(id),
+                _ if vk == VK_RETURN => close(true),
+                _ => {}
+            }
             true
         }
         VK_TAB => {
-            // Between the two edit boxes.
-            let next = if msg.hwnd == edits[0] { edits[1] } else { edits[0] };
-            unsafe { SetFocus(next) };
+            let to = with(|s| {
+                // (The first Tab only shows where the keyboard is.)
+                let there = !std::mem::replace(&mut s.keys, true) && matches!(s.focus, Focus::Item(_));
+                if there { s.focus } else { next_stop(&s.items, s.focus, key_down(VK_SHIFT)) }
+            });
+            if let Some(to) = to {
+                set_focus(to);
+            }
             true
         }
         _ => false,
@@ -678,6 +750,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 Some(0)
             }
             WM_ERASEBKGND => Some(1),
+            WM_ACTIVATE => {
+                // (Back from another window: the keyboard is where it was.)
+                if let Some(to) = with(|s| s.focus).filter(|_| wparam & 0xFFFF != 0) {
+                    set_focus(to);
+                }
+                Some(0)
+            }
+            WM_COMMAND if (wparam >> 16) as u32 == EN_SETFOCUS => {
+                with(|s| s.focus = if lparam as HWND == s.folders { Focus::Folders } else { Focus::Exclude });
+                Some(0)
+            }
             WM_CTLCOLOREDIT => with(|s| unsafe {
                 SetTextColor(wparam as HDC, s.theme.fore);
                 SetBkColor(wparam as HDC, s.theme.panel);
@@ -711,10 +794,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = ((lparam & 0xFFFF) as i16 as i32, ((lparam >> 16) & 0xFFFF) as i16 as i32);
-                with(|s| {
+                let on = with(|s| {
                     s.pressed = hit(s, x, y);
-                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                    s.pressed.map_or(s.focus, Focus::Item)
                 });
+                if let Some(on) = on {
+                    set_focus(on);
+                }
                 unsafe { SetCapture(hwnd) };
                 Some(0)
             }
@@ -742,5 +828,24 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     match r {
         Ok(Some(v)) => v,
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_goes_through_all_of_it() {
+        let ids = [Some(Id::StartWithWindows), None, Some(Id::Hotkey), Some(Id::Drive(0)), Some(Id::Away(0)), Some(Id::Service), Some(Id::Rebuild), Some(Id::Ok), Some(Id::Cancel)];
+        let items = ids.map(|id| Item { id, kind: Kind::Note, text: String::new(), rect: RECT::default() });
+        let start = Focus::Item(Id::StartWithWindows);
+        let round = |back: bool| std::iter::successors(Some(start), |f| Some(next_stop(&items, *f, back)).filter(|f| *f != start)).collect::<Vec<_>>();
+        let item = |id| Focus::Item(id);
+        let forth = round(false);
+        assert_eq!(forth, [start, item(Id::Hotkey), item(Id::Drive(0)), item(Id::Away(0)), item(Id::Service), Focus::Folders, Focus::Exclude, item(Id::Rebuild), item(Id::Ok), item(Id::Cancel)]);
+        let mut back = round(true);
+        back[1..].reverse();
+        assert_eq!(back, forth, "Shift+Tab: the same way back");
     }
 }

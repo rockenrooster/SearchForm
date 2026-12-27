@@ -19,10 +19,16 @@ pub const INVERT: u32 = 1012;
 pub const DELETE: u32 = 1013;
 pub const PROPERTIES: u32 = 1014;
 pub const RENAME: u32 = 1015;
+pub const CUT: u32 = 1016;
+pub const DELETE_FOR_GOOD: u32 = 1017;
 pub const SORT: u32 = 1020; // + index into SORTS
 pub const ASCENDING: u32 = 1030;
 pub const DESCENDING: u32 = 1031;
 pub const REFRESH: u32 = 1040;
+pub const ON_TOP: u32 = 1041;
+pub const TEXT_LARGER: u32 = 1042;
+pub const TEXT_SMALLER: u32 = 1043;
+pub const TEXT_NORMAL: u32 = 1044;
 pub const COLUMN: u32 = 1080; // + index into Col::ALL
 pub const CASE: u32 = 1050;
 pub const WORD: u32 = 1051;
@@ -43,6 +49,8 @@ pub const ABOUT: u32 = 1512;
 pub const INSTALL_UPDATE: u32 = 1513;
 
 pub const SORTS: [SortKey; 7] = [SortKey::Name, SortKey::Path, SortKey::Size, SortKey::Ext, SortKey::Mtime, SortKey::Ctime, SortKey::Attr];
+/// The digit that sorts by each, with Ctrl: Everything's.
+const SORT_DIGITS: [u8; 7] = [1, 2, 3, 4, 6, 7, 8];
 
 /// The submenus whose items change (rebuilt each time they open).
 pub struct Dynamic {
@@ -90,6 +98,7 @@ pub fn build() -> (HMENU, Dynamic) {
     item(file, EXIT, "E&xit\tCtrl+Q");
 
     let edit = sub(bar, "&Edit");
+    item(edit, CUT, "Cu&t\tCtrl+X");
     item(edit, COPY_FILES, "&Copy\tCtrl+C");
     sep(edit);
     item(edit, SELECT_ALL, "Select &All\tCtrl+A");
@@ -97,6 +106,7 @@ pub fn build() -> (HMENU, Dynamic) {
     sep(edit);
     item(edit, RENAME, "Rena&me\tF2");
     item(edit, DELETE, "&Delete\tDel");
+    item(edit, DELETE_FOR_GOOD, "Delete Permanentl&y\tShift+Del");
     item(edit, PROPERTIES, "P&roperties\tAlt+Enter");
 
     let view = sub(bar, "&View");
@@ -106,12 +116,17 @@ pub fn build() -> (HMENU, Dynamic) {
     }
     let sort = sub(view, "&Sort by");
     for (i, k) in SORTS.iter().enumerate() {
-        item(sort, SORT + i as u32, k.label());
+        item(sort, SORT + i as u32, &format!("{}\tCtrl+{}", k.label(), SORT_DIGITS[i]));
     }
     sep(sort);
     item(sort, ASCENDING, "&Ascending");
     item(sort, DESCENDING, "&Descending");
+    let text = sub(view, "&Text Size");
+    item(text, TEXT_LARGER, "&Larger\tCtrl++");
+    item(text, TEXT_SMALLER, "&Smaller\tCtrl+-");
+    item(text, TEXT_NORMAL, "&Normal\tCtrl+0");
     sep(view);
+    item(view, ON_TOP, "Always on T&op\tCtrl+T");
     item(view, REFRESH, "&Refresh\tF5");
 
     let search = sub(bar, "&Search");
@@ -125,7 +140,7 @@ pub fn build() -> (HMENU, Dynamic) {
         item(search, FILTER + i as u32, label);
     }
     sep(search);
-    let history = sub(search, "Recent &Searches");
+    let history = sub(search, "Recent &Searches (Ctrl+H)");
     item(search, CLEAR_HISTORY, "C&lear Recent Searches");
 
     let bookmarks = sub(bar, "&Bookmarks");
@@ -152,7 +167,7 @@ fn clear(m: HMENU) {
     }
 }
 
-fn shorten(s: &str) -> String {
+pub fn shorten(s: &str) -> String {
     let s = s.replace('&', "&&");
     if s.chars().count() > 60 { format!("{}…", s.chars().take(60).collect::<String>()) } else { s }
 }
@@ -173,6 +188,7 @@ pub fn prepare(menu: HMENU, d: &Dynamic, s: &crate::config::Settings, update: Op
     check(PATH, s.match_path);
     check(DIACRITICS, s.match_diacritics);
     check(REGEX, s.regex);
+    check(ON_TOP, s.on_top);
     radio(FILTER, FILTER + super::FILTERS.len() as u32 - 1, FILTER + s.filter.min(super::FILTERS.len() - 1) as u32);
     if let Some(i) = SORTS.iter().position(|k| *k == s.sort) {
         radio(SORT, SORT + SORTS.len() as u32 - 1, SORT + i as u32);

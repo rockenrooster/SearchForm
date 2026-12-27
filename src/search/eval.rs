@@ -180,6 +180,11 @@ fn compile(idx: &Index, node: &Node) -> Result<Compiled, String> {
     })
 }
 
+/// The regular expressions for names among a search's terms, to show what of a name they match.
+pub fn regexes(terms: &[Text]) -> Vec<Regex> {
+    terms.iter().filter(|t| t.mods.regex && !t.mods.path).filter_map(|t| regex(&t.text, t.mods.case, true).ok()).collect()
+}
+
 fn regex(pattern: &str, case: bool, multi_line: bool) -> Result<Regex, String> {
     RegexBuilder::new(pattern)
         .case_insensitive(!case)
