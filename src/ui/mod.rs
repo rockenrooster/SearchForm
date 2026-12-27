@@ -119,13 +119,14 @@ impl Button {
 /// A thread that searches: always the newest request, dropping any it didn't get to. (There are two: what someone types
 /// doesn't wait for a search the window makes by itself.)
 struct Searcher {
-    slot: Mutex<Option<(u64, Query)>>,
+    /// The search, its number, and whether it is to run on few threads.
+    slot: Mutex<Option<(u64, Query, bool)>>,
     ready: Condvar,
 }
 
 impl Searcher {
-    fn submit(&self, seq: u64, q: Query) {
-        *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = Some((seq, q));
+    fn submit(&self, seq: u64, q: Query, few: bool) {
+        *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = Some((seq, q, few));
         self.ready.notify_one();
     }
 }
@@ -137,7 +138,7 @@ fn spawn_searcher(name: &str, engine: Arc<Engine>, hwnd: HWND) -> Arc<Searcher> 
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || loop {
-            let (seq, q) = {
+            let (seq, q, few) = {
                 let mut slot = s2.slot.lock().unwrap_or_else(|p| p.into_inner());
                 loop {
                     if let Some(job) = slot.take() {
@@ -146,7 +147,7 @@ fn spawn_searcher(name: &str, engine: Arc<Engine>, hwnd: HWND) -> Arc<Searcher> 
                     slot = s2.ready.wait(slot).unwrap_or_else(|p| p.into_inner());
                 }
             };
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.search(&q)))
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.search_on(&q, few)))
                 .unwrap_or_else(|_| Results { error: Some("The search failed (see the log).".into()), ..Default::default() });
             let boxed = Box::into_raw(Box::new((q, r)));
             // SAFETY: ownership of the box passes to the window, which frees it; if posting fails, free it here.
@@ -171,6 +172,8 @@ pub struct App {
     /// The number of the last search, and of the last one whose results came.
     seq: u64,
     came: u64,
+    /// What is shown takes long to find on a few threads: refreshes use them all.
+    heavy: bool,
     searcher: Arc<Searcher>,
     refresher: Arc<Searcher>,
     hot: Option<Button>,
@@ -236,11 +239,17 @@ fn key_down(vk: u16) -> bool {
     unsafe { GetKeyState(vk as i32) < 0 }
 }
 
-/// How long the window waits before it searches again because the index changed: what that costs (four threads for as long
-/// as the last search took) stays below a tenth of one processor's time in front, and a fiftieth behind other windows.
-fn refresh_delay(took: Duration, front: bool) -> u32 {
-    let cost = 4 * took.as_millis().min(100_000) as u32;
-    if front { (cost * 10).clamp(500, 3000) } else { (cost * 50).clamp(3000, 30_000) }
+/// How long the window waits before it searches again because the index changed: what that costs (its threads for as long
+/// as the last search took) stays below a tenth of one processor's time in front, and a fiftieth behind other windows, but
+/// for searches so slow that this would take too long.
+fn refresh_delay(took: Duration, threads: usize, front: bool) -> u32 {
+    let cost = (took.as_millis() as usize).saturating_mul(threads).min(1 << 20) as u32;
+    if front { (cost * 10).clamp(500, 15_000) } else { (cost * 50).clamp(3000, 60_000) }
+}
+
+/// Would a search that took this long on so many threads keep the index busy for too long on four?
+fn takes_long(took: Duration, threads: usize) -> bool {
+    took > Duration::from_millis(if threads > 4 { 60 } else { 100 })
 }
 
 fn in_front(hwnd: HWND) -> bool {
@@ -297,7 +306,7 @@ impl App {
     fn submit(&mut self, refresh: bool) {
         self.seq += 1;
         let by = if refresh { &self.refresher } else { &self.searcher };
-        by.submit(self.seq, Query { refresh, ..self.query() });
+        by.submit(self.seq, Query { refresh, ..self.query() }, refresh && !self.heavy);
         self.stale = false;
     }
 
@@ -307,7 +316,7 @@ impl App {
         if self.visible && !self.minimized && !self.refresh_armed {
             self.refresh_armed = true;
             // SAFETY: our window.
-            unsafe { SetTimer(self.hwnd, TIMER_RESEARCH, refresh_delay(self.results.took, in_front(self.hwnd) && someone_there()), None) };
+            unsafe { SetTimer(self.hwnd, TIMER_RESEARCH, refresh_delay(self.results.took, self.results.threads, in_front(self.hwnd) && someone_there()), None) };
         }
     }
 
@@ -366,6 +375,7 @@ impl App {
         }
         let q = Query { refresh: false, ..q }; // (the same search, whoever wanted it)
         let same = self.shown.as_ref() == Some(&q);
+        self.heavy = (same && self.heavy) || takes_long(r.took, r.threads);
         // The same search again (the index changed): the selection and the focus stay on the same files, or on
         // everything if everything was selected. (Once the index was laid out anew every entry has another number, and
         // which files these were can't be told: better none than others.)
@@ -2359,6 +2369,7 @@ pub fn run(start: Start) -> i32 {
         shown: None,
         seq: 0,
         came: 0,
+        heavy: false,
         searcher,
         refresher,
         hot: None,
@@ -2522,9 +2533,11 @@ mod tests {
 
     #[test]
     fn how_often_it_refreshes() {
-        let delay = |ms, front| refresh_delay(Duration::from_millis(ms), front);
-        assert_eq!([delay(0, true), delay(20, true), delay(500, true)], [500, 800, 3000]);
-        assert_eq!([delay(5, false), delay(30, false), delay(9000, false)], [3000, 6000, 30_000]);
+        let delay = |ms, threads, front| refresh_delay(Duration::from_millis(ms), threads, front);
+        assert_eq!([delay(0, 4, true), delay(20, 4, true), delay(50, 32, true)], [500, 800, 15_000]);
+        assert_eq!([delay(5, 4, false), delay(30, 4, false), delay(u64::MAX, 32, false)], [3000, 6000, 60_000]);
+        let long = |ms, threads| takes_long(Duration::from_millis(ms), threads);
+        assert!(!long(50, 32) && long(70, 32) && !long(90, 4) && long(110, 4));
         // SAFETY: a window of the desktop, which nothing covers for long, and one that shows nowhere.
         let hidden = unsafe { CreateWindowExW(0, w!("STATIC"), w!(""), WS_POPUP, -32000, -32000, 50, 50, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
         assert!(covered(hidden));

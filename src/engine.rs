@@ -159,6 +159,8 @@ pub struct Results {
     /// A function the search asks for that there isn't (`width:`): that term finds nothing.
     pub unknown: Option<String>,
     pub took: Duration,
+    /// On how many threads.
+    pub threads: usize,
 }
 
 /// What the window shows about indexing.
@@ -426,6 +428,12 @@ impl Engine {
     }
 
     pub fn search(&self, q: &Query) -> Results {
+        self.search_on(q, q.refresh)
+    }
+
+    /// [`Engine::search`] on all threads, or (`few`) on four: that costs less, but a search that then takes long keeps the
+    /// index from being changed all the while, and with it every other search and the window from reading it.
+    pub fn search_on(&self, q: &Query, few: bool) -> Results {
         let t = Instant::now();
         let before = {
             let mut used = self.used.lock().unwrap_or_else(|p| p.into_inner());
@@ -456,8 +464,8 @@ impl Engine {
             }
             r
         };
-        let mut r = if q.refresh { win::refresh_pool().install(find) } else { find() };
-        r.took = t.elapsed();
+        let mut r = if few { win::refresh_pool().install(find) } else { find() };
+        (r.took, r.threads) = (t.elapsed(), if few { win::refresh_pool().current_num_threads() } else { rayon::current_num_threads() });
         if std::env::var_os("SEARCHFORM_TRACE_MEM").is_some() {
             win::log(&format!("search {:?}: {} results in {:.1?}; {} MB", q.text, r.ids.len(), r.took, win::private_mb()));
         }
