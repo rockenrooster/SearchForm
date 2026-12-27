@@ -111,8 +111,16 @@ if ($SignOnly) {
 # ---------------------------------------------------------------------------------- the exe
 # Cargo reads .cargo\config.toml (static C runtime) and rust-toolchain.toml from the current folder.
 Push-Location $root
-try { Run cargo build --release --locked } finally { Pop-Location }
-$builtExe = Join-Path $root "target\release\SearchForm.exe"
+try {
+    # (Where it builds can be set by CARGO_TARGET_DIR, or in a cargo configuration.)
+    $builtExe = Join-Path (cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json).target_directory "release\SearchForm.exe"
+    # An earlier build's exe must not be taken for this one's.
+    Remove-Item $builtExe -Force -ErrorAction SilentlyContinue
+    Run cargo build --release --locked
+}
+finally { Pop-Location }
+$says = (Get-Item $builtExe).VersionInfo.FileVersion
+if ($says -ne $newVersion) { throw "$builtExe has version $says, not $newVersion." }
 
 $exeText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($builtExe))
 if ($exeText -match '(?i)vcruntime\d+\.dll|api-ms-win-crt-') {

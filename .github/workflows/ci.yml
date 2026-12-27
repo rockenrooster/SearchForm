@@ -9,8 +9,44 @@ on:
 permissions:
   contents: read
 
+env:
+  # (Each run builds SearchForm once.)
+  CARGO_INCREMENTAL: 0
+
+# The tests and the lints at the same time. Each keeps its dependencies, built, for the next run: they only change with
+# the files the key is made of. (No release uses these: release.yml builds everything itself.)
 jobs:
-  app:
+  tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: pwsh
+        run: |
+          $channel = (Select-String -Path rust-toolchain.toml -Pattern 'channel = "([^"]+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $channel --profile minimal --target x86_64-pc-windows-msvc
+
+      - name: Dependencies
+        id: dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            target
+          key: tests-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Keep the dependencies only
+        if: steps.dependencies.outputs.cache-hit != 'true'
+        run: cargo clean -p searchform
+
+  lints:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -23,8 +59,19 @@ jobs:
           $channel = (Select-String -Path rust-toolchain.toml -Pattern 'channel = "([^"]+)"').Matches[0].Groups[1].Value
           rustup toolchain install $channel --profile minimal --component clippy --target x86_64-pc-windows-msvc
 
-      - name: Tests
-        run: cargo test --locked
+      - name: Dependencies
+        id: dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            target
+          key: lints-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
 
       - name: Lints
         run: cargo clippy --locked -- -D warnings
+
+      - name: Keep the dependencies only
+        if: steps.dependencies.outputs.cache-hit != 'true'
+        run: cargo clean -p searchform

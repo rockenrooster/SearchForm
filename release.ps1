@@ -57,12 +57,9 @@ try {
         Write-Warning "CHANGELOG.md has no '## $Version' section: the release notes will be GitHub's list of commits."
     }
 
-    & cargo test --locked
-    if ($LASTEXITCODE -ne 0) { throw "cargo test failed: nothing was released." }
-    & cargo clippy --locked -- -D warnings
-    if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed: nothing was released." }
-
-    & .\build.ps1 -Version $Version
+    # The tests, the lints and the build of what ships, at the same time. VERSION stays as it was if one of them fails.
+    & .\scripts\verify.ps1 -Version $Version -NoSoak
+    if ($LASTEXITCODE -ne 0) { throw "A check failed (see above): nothing was released." }
     RunGit add -A
     git diff --cached --quiet
     if ($LASTEXITCODE -eq 1) {

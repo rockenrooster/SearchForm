@@ -10,11 +10,13 @@
 //!   `root:` `child:` `childcount:` `childfilecount:` `childfoldercount:` `dupe:` `sizedupe:`, and the macros `audio:`
 //!   `zip:` `doc:` `exe:` `pic:` `video:`.
 
+#[cfg(test)]
+mod answers;
 pub mod eval;
 pub mod simd;
 pub mod values;
 
-use values::{parse_date_range, parse_number_range, parse_size_range};
+use values::{Clock, parse_date_range_with, parse_number_range, parse_size_range};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mods {
@@ -177,11 +179,17 @@ fn ext_node(v: &str) -> Node {
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    clock: &'a dyn Fn() -> Clock,
 }
 
 /// Parses a search. `defaults` are the window's Match case / Match path / Whole word / Regex toggles. With regex
 /// on, the whole search is one regular expression (as in Everything).
 pub fn parse(query: &str, defaults: Mods) -> Result<Node, String> {
+    parse_at(query, defaults, &crate::win::clock)
+}
+
+/// [`parse`] with another clock than this PC's (asked only for a date).
+pub fn parse_at(query: &str, defaults: Mods, clock: &dyn Fn() -> Clock) -> Result<Node, String> {
     if defaults.regex {
         let q = query.trim();
         if q.is_empty() {
@@ -189,9 +197,7 @@ pub fn parse(query: &str, defaults: Mods) -> Result<Node, String> {
         }
         return Ok(Node::Leaf(Leaf::Text(Text { text: q.to_string(), kind: TextKind::Contains, mods: defaults })));
     }
-    let mut p = Parser { s: query.as_bytes(), i: 0 };
-    let node = p.and(defaults, false)?;
-    Ok(node)
+    Parser { s: query.as_bytes(), i: 0, clock }.and(defaults, false)
 }
 
 impl Parser<'_> {
@@ -299,7 +305,7 @@ impl Parser<'_> {
         if any_quote && !text.contains(':') {
             return Ok(text_node(text, mods));
         }
-        interpret(&text, mods)
+        interpret(&text, mods, self.clock)
     }
 }
 
@@ -374,7 +380,7 @@ fn values(name: &str, v: &str, leaf: impl Fn(&str) -> Option<Leaf>) -> Result<No
     Ok(Node::or(v.split(';').map(one).collect::<Result<_, String>>()?))
 }
 
-fn interpret(text: &str, mods: Mods) -> Result<Node, String> {
+fn interpret(text: &str, mods: Mods, clock: &dyn Fn() -> Clock) -> Result<Node, String> {
     let Some((name, value)) = text.split_once(':') else {
         return Ok(text_node(text.to_string(), mods));
     };
@@ -382,12 +388,13 @@ fn interpret(text: &str, mods: Mods) -> Result<Node, String> {
     let mut m = mods;
     let mut filters = Vec::new();
     if apply_modifier(&lname, &mut m, &mut filters) {
-        let rest = if value.is_empty() { Node::All } else { interpret(value, m)? };
+        let rest = if value.is_empty() { Node::All } else { interpret(value, m, clock)? };
         filters.push(rest);
         return Ok(Node::and(filters));
     }
     let v = unquote(value);
     let leaf = |l: Leaf| Ok(Node::Leaf(l));
+    let date = |of: DateField| values(name, v, |v| parse_date_range_with(v, &clock()).map(|(lo, hi)| Leaf::Date(of, lo, hi)));
     match lname.as_str() {
         "ext" => Ok(ext_node(v)),
         "audio" => leaf(Leaf::Ext(ext_list(AUDIO))).map(|n| with_rest(n, v, m)),
@@ -397,8 +404,8 @@ fn interpret(text: &str, mods: Mods) -> Result<Node, String> {
         "pic" | "picture" | "image" => leaf(Leaf::Ext(ext_list(PIC))).map(|n| with_rest(n, v, m)),
         "video" => leaf(Leaf::Ext(ext_list(VIDEO))).map(|n| with_rest(n, v, m)),
         "size" => values(name, v, |v| parse_size_range(v).map(|(lo, hi)| Leaf::Size(lo, hi))),
-        "dm" | "datemodified" => values(name, v, |v| parse_date_range(v).map(|(lo, hi)| Leaf::Date(DateField::Modified, lo, hi))),
-        "dc" | "datecreated" => values(name, v, |v| parse_date_range(v).map(|(lo, hi)| Leaf::Date(DateField::Created, lo, hi))),
+        "dm" | "datemodified" => date(DateField::Modified),
+        "dc" | "datecreated" => date(DateField::Created),
         "attrib" | "attributes" | "attr" => {
             let (mut must, mut must_not) = (0u32, 0u32);
             let mut negate = false;
@@ -436,7 +443,7 @@ fn interpret(text: &str, mods: Mods) -> Result<Node, String> {
         "childfilecount" => values(name, v, |v| parse_number_range(v).map(|(lo, hi)| Leaf::Children(Count::Files, lo, hi))),
         "childfoldercount" => values(name, v, |v| parse_number_range(v).map(|(lo, hi)| Leaf::Children(Count::Folders, lo, hi))),
         // A name in the folder, or a search of its own (`child:ext:mkv`).
-        "child" => leaf(Leaf::Child(Box::new(interpret(value, Mods { whole_name: true, path: false, ..m })?))),
+        "child" => leaf(Leaf::Child(Box::new(interpret(value, Mods { whole_name: true, path: false, ..m }, clock)?))),
         "startwith" | "startswith" => Ok(kind_node(v, TextKind::StartsWith, m)),
         "endwith" | "endswith" => Ok(kind_node(v, TextKind::EndsWith, m)),
         "empty" => leaf(Leaf::Empty),

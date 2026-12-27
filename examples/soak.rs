@@ -2,10 +2,11 @@
 //! while it is closed; after each round the index is compared with the disk (every name, kind and size, and every
 //! file's date), and a few searches with it.
 //!
-//!   cargo run --release --example soak -- <folder> [rounds] [drive] [seed]
+//!   cargo run --release --example soak -- <folder> [rounds] [folder|drive] [seed,seed...]
 //!
 //! The folder (its name must start with `soak`) is emptied first. It is a root of its own, watched for changes, or
 //! with `drive` its whole drive is indexed, kept current through the change journal, and only its part is compared.
+//! Several seeds run at the same time, each in a folder of its own beside it.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -81,7 +82,7 @@ fn child(folder: &str, drive: bool, db: &Path) {
                         println!("BAD disk {} index {}; on disk only {missing:?}; in the index only {extra:?}", disk.len(), ours.len());
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(200));
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
             "quit" => {
@@ -257,6 +258,23 @@ fn main() {
     assert!(folder.file_name().is_some_and(|n| n.to_string_lossy().starts_with("soak")), "the folder's name must start with soak: it is emptied");
     let rounds: usize = args.get(1).and_then(|r| r.parse().ok()).unwrap_or(10);
     let drive = args.get(2).is_some_and(|a| a == "drive");
+    if let Some(seeds) = args.get(3).filter(|s| s.contains(',')) {
+        let runs: Vec<Child> = seeds
+            .split(',')
+            .map(|seed| {
+                let own = format!("{}-{seed}", folder.to_string_lossy());
+                Command::new(std::env::current_exe().unwrap()).args([&own, &args[1], &args[2], seed]).stdout(Stdio::piped()).spawn().unwrap()
+            })
+            .collect();
+        // (Their output is read at the same time: one that isn't read stops once a pipe is full.)
+        let reads: Vec<_> = runs.into_iter().map(|c| std::thread::spawn(move || c.wait_with_output().unwrap())).collect();
+        let mut failed = false;
+        for out in reads.into_iter().map(|r| r.join().unwrap()) {
+            print!("{}", String::from_utf8_lossy(&out.stdout));
+            failed |= !out.status.success();
+        }
+        std::process::exit(failed as i32);
+    }
     let seed = args.get(3).and_then(|s| s.parse().ok()).unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
     let db = folder.with_extension("db");
     let _ = std::fs::remove_dir_all(&folder);

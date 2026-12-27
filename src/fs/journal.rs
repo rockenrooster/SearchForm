@@ -430,41 +430,43 @@ mod tests {
         };
         let start = j.next_usn;
         std::fs::write(dir.join("hello.txt"), b"x").unwrap();
-        // The folders reported from `from` on, and the renamed ones among this test's own (other programs rename theirs
-        // meanwhile), each released after (as between looks).
-        let own = format!("sf-journal-{}", std::process::id());
+        // The folders reported from `from` on, and the renamed ones, as paths below this test's own: other programs change
+        // and rename theirs on the same drive meanwhile. Released after (as between looks).
+        let own = want.trim_start_matches(r"\\?\")[2..].to_string();
         let seen = |j: &mut Journal, from: i64| {
             let (mut to, mut dirty, mut fresh) = (from, Vec::new(), Vec::new());
+            let one = |p: &String| p.to_ascii_lowercase().strip_prefix(&own).filter(|p| p.is_empty() || p.starts_with('\\')).map(String::from);
+            let below = |paths: Vec<String>| paths.iter().filter_map(one).collect::<Vec<_>>();
             follow(j, &mut to, Duration::from_secs(60), &|| false, &mut |folders, renamed, _| {
-                dirty.extend(folders.iter().map(|p| p.to_ascii_lowercase()));
-                fresh.extend(renamed.iter().map(|p| p.to_ascii_lowercase()).filter(|p| p.contains(&own)));
+                dirty.extend(below(folders));
+                fresh.extend(below(renamed));
             })
             .unwrap();
             j.release();
             (to, dirty, fresh)
         };
         let (from, dirty, _) = seen(&mut j, start);
-        assert!(dirty.iter().any(|p| want.ends_with(p.as_str())), "the temp folder's change was not seen");
+        assert!(dirty.contains(&String::new()), "the temp folder's change was not seen");
         // A folder renamed while only a folder below it is known by path: later changes there have the new path.
         std::fs::create_dir_all(dir.join("app").join("src")).unwrap();
         let (from, dirty, fresh) = seen(&mut j, from);
-        assert!(dirty.iter().any(|p| p.ends_with("\\app\\src")), "new folders are reported: {dirty:?}");
-        assert!(!fresh.iter().any(|p| p.contains("\\app")), "but not as others in the place of old ones: {fresh:?}");
+        assert!(dirty.iter().any(|p| p == "\\app\\src"), "new folders are reported: {dirty:?}");
+        assert!(fresh.is_empty(), "but not as others in the place of old ones: {fresh:?}");
         std::fs::write(dir.join("app").join("src").join("a.rs"), b"x").unwrap();
         let (from, dirty, _) = seen(&mut j, from);
-        assert!(dirty.iter().any(|p| p.ends_with("\\app\\src")), "{dirty:?}");
+        assert!(dirty.iter().any(|p| p == "\\app\\src"), "{dirty:?}");
         std::fs::rename(dir.join("app"), dir.join("app2")).unwrap();
         std::fs::write(dir.join("app2").join("src").join("b.rs"), b"x").unwrap();
         let (from, dirty, fresh) = seen(&mut j, from);
-        assert!(dirty.iter().any(|p| p.ends_with("\\app2\\src")), "the new path is found: {dirty:?}");
-        assert!(!dirty.iter().any(|p| p.ends_with("\\app\\src")), "{dirty:?}");
-        assert!(fresh.iter().any(|p| p.ends_with("\\app2")), "{fresh:?}");
+        assert!(dirty.iter().any(|p| p == "\\app2\\src"), "the new path is found: {dirty:?}");
+        assert!(!dirty.iter().any(|p| p == "\\app\\src"), "{dirty:?}");
+        assert_eq!(fresh, ["\\app2"]);
         // A hard link made in another folder: that folder has a new name in it.
         std::fs::create_dir_all(dir.join("links")).unwrap();
         let (from, _, _) = seen(&mut j, from);
         std::fs::hard_link(dir.join("app2").join("src").join("b.rs"), dir.join("links").join("b.rs")).unwrap();
         let (from, dirty, _) = seen(&mut j, from);
-        assert!(dirty.iter().any(|p| p.ends_with("\\links")), "the link's folder is reported: {dirty:?}");
+        assert!(dirty.iter().any(|p| p == "\\links"), "the link's folder is reported: {dirty:?}");
         // A folder that is gone is gone for good; its path isn't asked for again.
         let id = {
             use std::os::windows::fs::OpenOptionsExt;

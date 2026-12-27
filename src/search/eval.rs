@@ -902,6 +902,133 @@ mod tests {
         }
     }
 
+    /// xorshift64*
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n
+        }
+
+        fn of<'a>(&mut self, all: &[&'a str]) -> &'a str {
+            all[self.below(all.len())]
+        }
+    }
+
+    /// Any search there could be, whether it makes sense or not.
+    fn random_search(r: &mut Rng, depth: usize) -> String {
+        const TEXTS: &[&str] = &[
+            "a", "b", "foo", "bar", "txt", ".txt", "*.txt", "a*", "*a*", "?oo", "f?o*", "foo bar", "uber", "\u{fc}ber", "\u{dc}BER", "stra\u{df}e", "strasse", "\u{65e5}", "2019", "(2019)", "img_", "IMG",
+            "src", r"src\", r"\src", r"src\a", "c:", r"c:\", r"c:\src", r"c:\src\", r"c:\*\a*", r"c:\**.txt", r"**\a", r"s*c\*.txt", r"d:\", r"photos\", r"e:\photos\2020\a", r"windows\system32", "path:a",
+            r"path:src\a", "a/b", "/src/", ".", "..", "", "\"a b\"", "\"", "*", "**", "?", "\u{1F600}", "k", "i", "e",
+        ];
+        const MODIFIERS: &[&str] = &["case:", "nocase:", "path:", "nopath:", "ww:", "wfn:", "diacritics:", "regex:", "file:", "folder:", "startwith:", "endwith:"];
+        const FUNCTIONS: &[&str] = &[
+            "ext:txt", "ext:", "ext:gz;jpg", "ext:t?t", "ext:tar.gz", "size:>1kb", "size:0", "size:<5kb", "size:1kb..3kb", "size:!=0", "size:>4gb", "dm:<1971", "dm:>=1970", "dm:1970", "dc:1970-1-1", "attrib:d",
+            "attrib:!d", "len:5", "len:>6", "len:<3", "path:len:>12", "depth:2", "depth:>2", "empty:", "root:", "child:a.txt", "child:*.txt", "child:ext:jpg", "childcount:>2", "childcount:0", "childfilecount:1",
+            "childfoldercount:>0", r"parent:c:\src", "parent:c:", "dupe:", "sizedupe:", "audio:", "pic:", "doc:a", "video:", "exe:", "zip:",
+        ];
+        const REGEXES: &[&str] = &["^a", "a$", "^[a-c]", r"\.txt$", "a|b", "^.{3}$", r"\d+", "[^.]*$", r"\Afoo", r"txt\z", "(?i)FOO", ".", "["];
+        let mut out = String::new();
+        for i in 0..1 + r.below(3) {
+            if i > 0 {
+                out.push_str(r.of(&[" ", " ", "|", " | ", "  "]));
+            }
+            match r.below(if depth < 2 { 12 } else { 10 }) {
+                0..=3 => out.push_str(r.of(TEXTS)),
+                4 | 5 => out.push_str(r.of(FUNCTIONS)),
+                6 => out.push_str(&format!("regex:{}", r.of(REGEXES))),
+                7 => out.push_str(&format!("{}{}", r.of(MODIFIERS), r.of(TEXTS))),
+                8 => out.push_str(&format!("{}{}{}", r.of(MODIFIERS), r.of(MODIFIERS), r.of(TEXTS))),
+                9 => out.push_str(&format!("!{}", if r.below(2) == 0 { r.of(TEXTS) } else { r.of(FUNCTIONS) })),
+                _ => {
+                    let before = r.of(&["", "!", "case:", "file:"]);
+                    out.push_str(&format!("{before}<{}>", random_search(r, depth + 1)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Random searches of random trees: at once, entry by entry, and with the index laid out anew, the same is found, and
+    /// nothing panics. (Others, and more: `SEARCHFORM_FUZZ=<seed>,<number of trees>`.)
+    #[test]
+    fn random_searches() {
+        const NAMES: &[&str] = &[
+            "a", "A", "ab", "a b", "a.txt", "A.TXT", "b.txt", "foo", "Foo.rs", "foo bar.md", "bar", "foo_bar", "foobar", ".git", ".gitignore", "x.tar.gz", "IMG_0001.JPG", "img_2.jpg", "\u{fc}ber.txt", "uber.txt",
+            "Stra\u{df}e", "e\u{301}.txt", "\u{65e5}\u{672c}.doc", "\u{1F600}.png", "(2019) x.mkv", "2019.mkv", "a-b.c", "a..b", "no ext", "s.p.a.c.e", "Windows", "system32", "src", "SRC", "node_modules", "i\u{307}.txt",
+            "\u{130}x", "K.txt", "\u{212a}.txt", "1", "01.txt",
+        ];
+        let asked = std::env::var("SEARCHFORM_FUZZ").unwrap_or_default();
+        let (seed, trees) = asked.split_once(',').map_or((1, 48), |(seed, n)| (seed.trim().parse().unwrap(), n.trim().parse().unwrap()));
+        let found = std::sync::atomic::AtomicUsize::new(0);
+        (0..trees).into_par_iter().for_each(|tree: u64| {
+            let mut r = Rng((seed * 1_000_003 + tree + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut x = Index::new();
+            let mut dirs: Vec<u32> = ["C:", r"E:\Photos\2020", "D:"].iter().map(|root| x.add_root(root, meta_dir())).collect();
+            for _ in 0..60 + r.below(400) {
+                let dir = dirs[r.below(dirs.len())];
+                match r.below(20) {
+                    0..=16 => {
+                        let name = if r.below(4) == 0 { format!("{}{}", r.below(30), r.of(NAMES)) } else { r.of(NAMES).to_string() };
+                        if x.find_child(dir, name.as_bytes()).is_none() {
+                            let (size, date) = (if r.below(40) == 0 { 5 << 30 } else { r.below(6) as u64 * 1000 }, r.below(500) as u64);
+                            let folder = r.below(4) == 0;
+                            let e = x.push(dir, name.as_bytes(), if folder { meta_dir() } else { meta_file(size, date) });
+                            dirs.extend(folder.then_some(e));
+                        }
+                    }
+                    17 if x.parent[dir as usize] != NONE => {
+                        x.kill(dir);
+                        dirs.retain(|&d| x.is_alive(d));
+                    }
+                    18 => {
+                        let e = r.below(x.len()) as u32;
+                        if x.is_alive(e) && !x.is_dir(e) {
+                            x.set_meta(e, meta_file(r.below(9) as u64 * 1000, 1 + r.below(900) as u64));
+                        }
+                    }
+                    _ if r.below(6) == 0 => {
+                        x.compact();
+                        dirs = x.alive.iter().map(|e| e as u32).filter(|&e| x.is_dir(e)).collect();
+                    }
+                    _ => {}
+                }
+            }
+            let laid_out = x.compacted();
+            for _ in 0..60 {
+                let q = random_search(&mut r, 0);
+                let what = || format!("{q:?} (seed {seed}, tree {tree})");
+                let mods = Mods { case: r.below(9) == 0, whole_word: r.below(9) == 0, path: r.below(9) == 0, diacritics: r.below(9) == 0, ..Mods::default() };
+                let Ok(node) = parse(&q, mods) else { continue };
+                let (hits, again) = match (run(&x, &node), run(&laid_out, &node)) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (Err(a), Err(b)) if a == b => continue, // (a regex that isn't one)
+                    (a, b) => panic!("{}: {:?} or {:?}", what(), a.err(), b.err()),
+                };
+                if !q.contains("dupe") {
+                    let c = compile(&x, &node).unwrap();
+                    let mut slow = par_bits(x.len(), |e| one(&x, &c, e, &mut Vec::new()));
+                    slow.and(&x.alive);
+                    assert!(hits == slow, "{}: at once and one by one", what());
+                }
+                let key = SortKey::ALL[r.below(7)];
+                let list = |x: &Index, hits: &Bits| {
+                    let mut v: Vec<(String, String)> = sort::ordered(x, hits, key, false).iter().map(|e| (key_of(x, key, e), x.path(e))).collect();
+                    let keys: Vec<String> = v.iter().map(|x| x.0.clone()).collect();
+                    v.sort();
+                    (keys, v)
+                };
+                assert_eq!(list(&x, &hits), list(&laid_out, &again), "{}, by {key:?}: laid out anew", what());
+                found.fetch_add(hits.count(), std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        assert!(found.into_inner() > trees as usize * 1000, "searches that find something");
+    }
+
     fn wtf8(x: &Index, e: u32) -> String {
         crate::index::wtf8_lossy(x.name(e))
     }

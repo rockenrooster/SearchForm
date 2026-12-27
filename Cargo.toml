@@ -95,6 +95,14 @@ debug = false
 
 [profile.dev]
 opt-level = 1
+# A panic says its line; what a debugger could show besides only costs time.
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 3
+debug = false
+
+# The tests take far longer to compile than to run: six seconds more of this save forty of that. (Releases are tested as
+# they ship: see .github/workflows/release.yml.)
+[profile.test]
+opt-level = 0
