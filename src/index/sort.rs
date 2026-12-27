@@ -598,6 +598,43 @@ impl Ids {
     pub fn to_vec(&self) -> Vec<u32> {
         self.iter().collect()
     }
+
+    /// The row of an entry in these results, which are in `key` order, found by comparing. None if it isn't in them, or not
+    /// where `idx` says now that it belongs.
+    fn row_of(&self, idx: &Index, key: SortKey, e: u32) -> Option<usize> {
+        let row = |i: usize| if self.rev { self.len() - 1 - i } else { i };
+        let before = |x: u32| if self.unsorted { x < e } else { cmp_by(idx, key, x, e) == Ordering::Less };
+        let (mut lo, mut hi) = (0, self.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if before(self.get(row(mid))?) { lo = mid + 1 } else { hi = mid }
+        }
+        (lo < self.len() && self.get(row(lo)) == Some(e)).then(|| row(lo))
+    }
+
+    /// Where some entries of `idx` are in these results, which it was searched for in `key` order: each with its row, those
+    /// that aren't there left out. A few are looked up one by one; only if one isn't where it belongs (it changed since the
+    /// search) are all rows walked through, which can be ten million.
+    pub fn rows_of(&self, idx: &Index, key: SortKey, entries: &[u32]) -> Vec<(usize, u32)> {
+        let few = entries.len() <= 1000;
+        let mut rows = Vec::with_capacity(entries.len());
+        let mut left = std::collections::HashSet::new();
+        for &e in entries.iter().filter(|&&e| idx.is_alive(e)) {
+            match self.row_of(idx, key, e).filter(|_| few) {
+                Some(row) => rows.push((row, e)),
+                None => _ = left.insert(e),
+            }
+        }
+        for (row, e) in self.iter().enumerate() {
+            if left.is_empty() {
+                break;
+            }
+            if left.remove(&e) {
+                rows.push((row, e));
+            }
+        }
+        rows
+    }
 }
 
 /// Keeps the ids of `src` that pass `keep`, in order, in parallel: count per chunk, then each chunk writes its
@@ -730,6 +767,7 @@ fn merge(idx: &Index, key: SortKey, a: &[u32], b: &[u32]) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::Meta;
     use crate::index::tests::*;
 
     fn names(idx: &Index, ids: &[u32]) -> Vec<String> {
@@ -828,6 +866,60 @@ mod tests {
         let merged = order_hits(&x, &all, SortKey::Name, false, 1000);
         assert!(!merged.unsorted());
         assert_eq!(merged.to_vec(), slow(&x, SortKey::Name));
+    }
+
+    /// Rows found by comparing are those a walk through all of them finds: in every order and both directions, with many
+    /// that compare the same, in results that are the index's own order, that and a patch, copied, or not sorted yet, and
+    /// after files have changed, gone and come since the search.
+    #[test]
+    fn rows_of_entries() {
+        let mut x = Index::new();
+        let r = x.add_root("C:", meta_dir());
+        let mut dirs = vec![r];
+        for i in 0..6000u64 {
+            let (parent, name) = (dirs[i as usize % dirs.len()], format!("{}{}.{}", if i % 2 == 0 { "f" } else { "F" }, i % 1500, ["txt", "BIN", "bin"][i as usize % 3]));
+            if i % 50 == 0 {
+                dirs.push(x.push(parent, format!("Dir{i}").as_bytes(), meta_dir()));
+            } else {
+                x.push(parent, name.as_bytes(), Meta { attr: 0x20 | (i as u32 % 3), ..meta_file(i % 40, i % 70) });
+            }
+        }
+        x.compact();
+        x.sorts.install(build(&x, &PRESORTED));
+        for step in 0..3 {
+            if step > 0 {
+                (0..40).for_each(|i| _ = x.push(i % 30, format!("new{step}{}", i % 7).as_bytes(), meta_file(3, 3)));
+                (100..2000).step_by(37).for_each(|e| x.set_meta(e, meta_file(7, 8 + step)));
+            }
+            let mut some = x.alive.clone();
+            (0..x.len()).step_by(3).for_each(|e| some.clear(e));
+            for (hits, key, desc) in [&x.alive, &some].into_iter().flat_map(|h| SortKey::ALL.into_iter().flat_map(move |k| [(h, k, false), (h, k, true)])) {
+                for unsorted in [false, true] {
+                    let ids = if unsorted { Ids::own(hits.iter().map(|e| e as u32).collect(), desc, true) } else { ordered(&x, hits, key, desc) };
+                    let all: Vec<u32> = (0..x.len() as u32).step_by(7).collect();
+                    let walk = |of: &[u32]| ids.iter().enumerate().filter(|(_, e)| of.contains(e)).collect::<Vec<_>>();
+                    let sorted = |mut v: Vec<(usize, u32)>| (v.sort_unstable(), v).1;
+                    assert_eq!(sorted(ids.rows_of(&x, key, &all)), walk(&all), "{key:?} {desc} {unsorted}");
+                    // By comparing alone, where nothing has changed since.
+                    assert!(all.iter().all(|&e| ids.row_of(&x, key, e).is_some() == hits.get(e as usize)), "{key:?} {desc} {unsorted}");
+                }
+            }
+        }
+        // Something changes after the search.
+        for key in SortKey::ALL {
+            let hits = x.alive.clone();
+            let ids = ordered(&x, &hits, key, key == SortKey::Mtime);
+            let asked: Vec<u32> = (1..400).step_by(3).collect();
+            asked.iter().step_by(2).for_each(|&e| x.set_meta(e, meta_file(1_000_000 + e as u64, 500 + e as u64)));
+            let gone = asked[9];
+            x.kill(gone);
+            let new = x.push(0, b"after it", meta_file(1, 1));
+            let want: Vec<(usize, u32)> = ids.iter().enumerate().filter(|(_, e)| asked.contains(e) && x.is_alive(*e)).collect();
+            let mut rows = ids.rows_of(&x, key, &[&asked[..], &[new]].concat());
+            rows.sort_unstable();
+            assert_eq!(rows, want, "{key:?}");
+        }
+        assert!(Ids::default().rows_of(&x, SortKey::Name, &[1, 2]).is_empty());
     }
 
     #[test]

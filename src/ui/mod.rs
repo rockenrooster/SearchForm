@@ -258,13 +258,14 @@ impl App {
         let q = Query { refresh: false, ..q }; // (the same search, whoever wanted it)
         let same = self.shown.as_ref() == Some(&q);
         // The same search again (the index changed): the selection and the focus stay on the same files, or on
-        // everything if everything was selected.
+        // everything if everything was selected. (Once the index was laid out anew every entry has another number, and
+        // which files these were can't be told: better none than others.)
         let selected = list::send(self.list, LVM_GETSELECTEDCOUNT, 0, 0) as usize;
         let all = same && selected > 1 && selected == self.results.ids.len();
+        let row = list::send(self.list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
         let (mut keep, mut focused) = (Vec::new(), None);
-        if same && !all {
+        if same && !all && r.epoch == self.results.epoch {
             keep = self.selected_ids();
-            let row = list::send(self.list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
             focused = if row >= 0 { self.results.ids.get(row as usize) } else { None };
         }
         let n = r.ids.len();
@@ -274,30 +275,26 @@ impl App {
             unsafe { SetTimer(self.hwnd, TIMER_RESEARCH, 2000, None) };
         }
         self.results = r;
+        let sort = q.sort;
         self.shown = Some(q);
         let flags = if same { LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL } else { 0 };
         list::send(self.list, LVM_SETITEMCOUNT, n, flags as isize);
         if all {
             set_state(self.list, usize::MAX, LVIS_SELECTED, LVIS_SELECTED);
         } else if same {
-            let want: std::collections::HashSet<u32> = keep.into_iter().collect();
-            let mut left = want.len() + focused.is_some_and(|f| !want.contains(&f)) as usize;
-            if left > 0 {
+            if selected > 0 || row >= 0 {
                 set_state(self.list, usize::MAX, 0, LVIS_SELECTED | LVIS_FOCUSED);
             }
-            for (row, id) in self.results.ids.iter().enumerate() {
-                if left == 0 {
-                    break;
-                }
-                let mut state = if want.contains(&id) { LVIS_SELECTED } else { 0 };
-                if focused == Some(id) {
-                    state |= LVIS_FOCUSED;
-                    list::send(self.list, LVM_SETSELECTIONMARK, 0, row as isize); // where Shift+arrows select from
-                }
-                if state != 0 {
-                    set_state(self.list, row, state, state);
-                    left -= 1;
-                }
+            let rows = |ids: &[u32]| {
+                let idx = self.engine.index.read().unwrap_or_else(|p| p.into_inner());
+                if idx.epoch == self.results.epoch { self.results.ids.rows_of(&idx, sort, ids) } else { Vec::new() }
+            };
+            for (row, _) in rows(&keep) {
+                set_state(self.list, row, LVIS_SELECTED, LVIS_SELECTED);
+            }
+            if let Some((row, _)) = focused.and_then(|f| rows(&[f]).pop()) {
+                set_state(self.list, row, LVIS_FOCUSED, LVIS_FOCUSED);
+                list::send(self.list, LVM_SETSELECTIONMARK, 0, row as isize); // where Shift+arrows select from
             }
         } else {
             set_state(self.list, usize::MAX, 0, LVIS_SELECTED | LVIS_FOCUSED);
