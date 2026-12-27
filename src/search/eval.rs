@@ -410,6 +410,9 @@ fn searched(list: &List, i: usize, marks: bool) -> &[u8] {
 
 /// The length of a name or path as Windows counts: in UTF-16 units, of which an emoji (four bytes here) has two.
 fn units(s: &[u8]) -> u64 {
+    if s.is_ascii() {
+        return s.len() as u64;
+    }
     s.iter().map(|&b| (b & 0xC0 != 0x80) as u64 + (b >= 0xF0) as u64).sum()
 }
 
