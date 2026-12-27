@@ -1,7 +1,7 @@
 # Everything that is checked before a release. What doesn't depend on each other runs at the same time, at low priority:
 # the lints and then the tests (they share a build folder), and the exe and Setup as they ship (build.ps1, with the exe's
 # self-check) and then, unless -NoSoak, random changes to folders on this PC, which the index has to follow through
-# restarts and kills (examples\soak.rs; about a minute).
+# restarts and kills (examples\soak.rs; that takes the longest).
 #
 #   .\scripts\verify.ps1                       what is built has the version in VERSION
 #   .\scripts\verify.ps1 -Version 0.2.0.0      that version (VERSION says so then, but not if something failed)
@@ -56,7 +56,7 @@ try {
                 $command = "`$ErrorActionPreference = 'Stop'; $($p.Run); exit `$LASTEXITCODE"
                 $p.Watch = [Diagnostics.Stopwatch]::StartNew()
                 $p.Process = Start-Process pwsh -WorkingDirectory $root -NoNewWindow -PassThru -RedirectStandardOutput "$($p.Log).out" -RedirectStandardError "$($p.Log).err" -ArgumentList @(
-                    "-NoProfile", "-EncodedCommand", [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command)))
+                    "-NoProfile", "-OutputFormat", "Text", "-EncodedCommand", [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command)))
                 # (What it starts inherits this. The handle is asked for now: without it there is no exit code later.)
                 $null = $p.Process.Handle
                 try { $p.Process.PriorityClass = "BelowNormal" } catch {}
