@@ -116,28 +116,26 @@ impl Button {
     }
 }
 
-/// The search thread: always runs the newest request, dropping any it didn't get to.
+/// A thread that searches: always the newest request, dropping any it didn't get to. (There are two: what someone types
+/// doesn't wait for a search the window makes by itself.)
 struct Searcher {
     slot: Mutex<Option<(u64, Query)>>,
     ready: Condvar,
 }
 
 impl Searcher {
-    fn submit(&self, seq: u64, mut q: Query) {
-        let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
-        // (A refresh in place of a search that hasn't begun: that one is still someone's.)
-        q.refresh &= slot.as_ref().is_none_or(|waiting| waiting.1.refresh);
-        *slot = Some((seq, q));
+    fn submit(&self, seq: u64, q: Query) {
+        *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = Some((seq, q));
         self.ready.notify_one();
     }
 }
 
-fn spawn_searcher(engine: Arc<Engine>, hwnd: HWND) -> Arc<Searcher> {
+fn spawn_searcher(name: &str, engine: Arc<Engine>, hwnd: HWND) -> Arc<Searcher> {
     let s = Arc::new(Searcher { slot: Mutex::new(None), ready: Condvar::new() });
     let s2 = s.clone();
     let hwnd = hwnd as usize;
     std::thread::Builder::new()
-        .name("search".into())
+        .name(name.into())
         .spawn(move || loop {
             let (seq, q) = {
                 let mut slot = s2.slot.lock().unwrap_or_else(|p| p.into_inner());
@@ -170,8 +168,11 @@ pub struct App {
     pub metrics: Metrics,
     results: Results,
     shown: Option<Query>,
+    /// The number of the last search, and of the last one whose results came.
     seq: u64,
+    came: u64,
     searcher: Arc<Searcher>,
+    refresher: Arc<Searcher>,
     hot: Option<Button>,
     pressed: Option<Button>,
     buttons: Vec<(Button, RECT)>,
@@ -242,6 +243,20 @@ fn refresh_delay(took: Duration, front: bool) -> u32 {
     if front { (cost * 10).clamp(500, 3000) } else { (cost * 50).clamp(3000, 30_000) }
 }
 
+fn in_front(hwnd: HWND) -> bool {
+    // SAFETY: plain call.
+    unsafe { GetForegroundWindow() == hwnd }
+}
+
+/// Has a key or the mouse been touched in the last minute?
+fn someone_there() -> bool {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: a struct of the size it says.
+    unsafe { GetLastInputInfo(&mut last) == 0 || GetTickCount().wrapping_sub(last.dwTime) < 60_000 }
+}
+
 /// Does nothing of a window show: is all of it behind others, or on another desktop? (With the desktop composed, Windows
 /// doesn't say: no part of a window that shows again has to be painted.)
 fn covered(hwnd: HWND) -> bool {
@@ -250,6 +265,9 @@ fn covered(hwnd: HWND) -> bool {
     let (mut cloaked, mut r) = (0u32, RECT::default());
     // SAFETY: plain calls about our window, with out-parameters of the stated size.
     unsafe {
+        if in_front(hwnd) {
+            return false; // (whatever else is drawn over it)
+        }
         DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, (&mut cloaked as *mut u32).cast(), 4);
         GetWindowRect(hwnd, &mut r);
         let at = |from: i32, to: i32, i: i32| from + (to - from) * (2 * i + 1) / (2 * POINTS);
@@ -278,7 +296,8 @@ impl App {
     /// `refresh`: by itself, because the index changed.
     fn submit(&mut self, refresh: bool) {
         self.seq += 1;
-        self.searcher.submit(self.seq, Query { refresh, ..self.query() });
+        let by = if refresh { &self.refresher } else { &self.searcher };
+        by.submit(self.seq, Query { refresh, ..self.query() });
         self.stale = false;
     }
 
@@ -288,7 +307,7 @@ impl App {
         if self.visible && !self.minimized && !self.refresh_armed {
             self.refresh_armed = true;
             // SAFETY: our window.
-            unsafe { SetTimer(self.hwnd, TIMER_RESEARCH, refresh_delay(self.results.took, GetForegroundWindow() == self.hwnd), None) };
+            unsafe { SetTimer(self.hwnd, TIMER_RESEARCH, refresh_delay(self.results.took, in_front(self.hwnd) && someone_there()), None) };
         }
     }
 
@@ -298,8 +317,10 @@ impl App {
         // SAFETY: plain calls.
         let double = Duration::from_millis(unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
         let clicked = self.clicked.and_then(|t| double.checked_sub(t.elapsed()));
-        // Nor while nobody sees it; it is looked at again soon whether that is still so.
-        let later = clicked.or_else(|| (self.visible && !self.minimized && covered(self.hwnd)).then_some(Duration::from_secs(2)));
+        // Nor in place of a search someone waits for; nor while nobody sees the window: whether that is still so is looked
+        // at again soon.
+        let busy = (self.came != self.seq).then_some(Duration::from_millis(500));
+        let later = clicked.or(busy).or_else(|| (self.visible && !self.minimized && covered(self.hwnd)).then_some(Duration::from_secs(2)));
         if let Some(later) = later {
             unsafe { SetTimer(self.hwnd, TIMER_RESEARCH, later.as_millis() as u32 + 1, None) };
             return;
@@ -336,7 +357,11 @@ impl App {
     }
 
     fn on_results(&mut self, seq: u64, q: Query, r: Results) {
-        if seq != self.seq || self.renaming.is_some() {
+        if seq != self.seq {
+            return;
+        }
+        self.came = seq;
+        if self.renaming.is_some() {
             return;
         }
         let q = Query { refresh: false, ..q }; // (the same search, whoever wanted it)
@@ -388,8 +413,9 @@ impl App {
         }
         // SAFETY: plain calls on our windows.
         unsafe { InvalidateRect(self.list, std::ptr::null(), 0) };
-        self.over = None; // (another file may be under the mouse)
-        self.tip.hide();
+        if self.tip.is_shown() {
+            self.show_tip(); // (another file may be under the mouse)
+        }
         self.selected_size.set(None);
         self.invalidate_status();
         self.update_title();
@@ -655,11 +681,10 @@ impl App {
             let idx = self.engine.index.read().unwrap_or_else(|p| p.into_inner());
             list::cut_off(&self.painter(&idx), row, col)
         };
-        if let Some((mut cell, text)) = cut {
-            // SAFETY: a rectangle is two points.
-            unsafe { windows_sys::Win32::Graphics::Gdi::MapWindowPoints(self.list, std::ptr::null_mut(), (&mut cell as *mut RECT).cast(), 2) };
-            self.tip.show(&text, &cell, self.metrics.font);
-        }
+        let Some((mut cell, text)) = cut else { return self.tip.hide() };
+        // SAFETY: a rectangle is two points.
+        unsafe { windows_sys::Win32::Graphics::Gdi::MapWindowPoints(self.list, std::ptr::null_mut(), (&mut cell as *mut RECT).cast(), 2) };
+        self.tip.show(&text, &cell, self.metrics.font);
     }
 
     /// Makes a column as wide as what its rows in view say.
@@ -1577,6 +1602,11 @@ fn pre_translate(msg: &MSG) -> bool {
     with_app(|a| a.tip.hide());
     let held = (key_down(VK_CONTROL), key_down(VK_SHIFT), key_down(VK_MENU));
     let Some(what) = shortcut(msg.wParam as u16, held, at) else { return false };
+    if msg.message == WM_SYSKEYDOWN {
+        // Windows has to see that Alt was held for another key: alone, letting go of it goes to the menu bar.
+        // SAFETY: as the control would have passed it on.
+        unsafe { DefWindowProcW(hwnd, msg.message, msg.wParam, msg.lParam) };
+    }
     match what {
         Do::Menu(id) => run_menu(hwnd, id),
         Do::Sort(key) => {
@@ -2313,7 +2343,8 @@ pub fn run(start: Start) -> i32 {
             PostMessageW(notify_hwnd as HWND, WM_ENGINE, 0, 0);
         }),
     );
-    let searcher = spawn_searcher(engine.clone(), hwnd);
+    let searcher = spawn_searcher("search", engine.clone(), hwnd);
+    let refresher = spawn_searcher("refresh", engine.clone(), hwnd);
     let ipc = settings.everything_ipc.then(|| crate::ipc::start(engine.clone()));
     let edit_brush = unsafe { CreateSolidBrush(theme.panel) };
     let app = App {
@@ -2327,7 +2358,9 @@ pub fn run(start: Start) -> i32 {
         results: Results::default(),
         shown: None,
         seq: 0,
+        came: 0,
         searcher,
+        refresher,
         hot: None,
         pressed: None,
         buttons: Vec::new(),

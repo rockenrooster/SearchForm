@@ -345,10 +345,10 @@ impl Parser<'_> {
                 self.i += 1;
                 continue;
             }
-            // Right after a function's colon, < and > compare (size:>1mb) rather than group; a modifier's colon
-            // followed by < still opens a group (case:<a|b>).
+            // Right after a function's colon, < and > compare (size:>1mb) rather than group, if it is one that can be
+            // compared: <a dupe:> is a group. A modifier's colon followed by < still opens one (case:<a|b>).
             let compares = raw.last() == Some(&b':')
-                && (b == b'>' || (b == b'<' && modifiers_only(&String::from_utf8_lossy(&raw), mods).is_none()));
+                && (b == b'>' && can_compare(&raw) || (b == b'<' && modifiers_only(&String::from_utf8_lossy(&raw), mods).is_none()));
             // A regex has its own | < and >.
             if !quoted && !compares && (b.is_ascii_whitespace() || matches!(b, b'|' | b'<' | b'>') && !in_regex(&raw)) {
                 break;
@@ -373,6 +373,17 @@ impl Parser<'_> {
         }
         interpret(&text, mods, self.clock)
     }
+}
+
+/// Does this end in the name of a function whose values are compared, with its colon?
+fn can_compare(raw: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(raw);
+    let name = text.trim_end_matches(':').rsplit(':').next().unwrap_or_default().to_string();
+    matches!(
+        &key(&name)[..],
+        "size" | "dm" | "datemodified" | "dc" | "datecreated" | "len" | "namelen" | "namelength" | "fullpathlen" | "fullpathlength"
+            | "depth" | "parents" | "parentcount" | "childcount" | "childfilecount" | "childfoldercount"
+    )
 }
 
 /// Is this the start of a regular expression, after `regex:`?
@@ -594,6 +605,11 @@ mod tests {
         assert_eq!(p("a b"), Node::And(vec![t("a"), t("b")]));
         assert_eq!(p("a b|c d"), Node::And(vec![t("a"), Node::Or(vec![t("b"), t("c")]), t("d")]));
         assert_eq!(p("a | b"), Node::Or(vec![t("a"), t("b")]));
+        // A function that ends a group, and one whose value starts like the end of one.
+        assert_eq!(p("<a dupe:> b"), Node::And(vec![t("a"), p("dupe:"), t("b")]));
+        assert_eq!(p("<a|ext:>|b"), Node::Or(vec![Node::Or(vec![t("a"), p("ext:")]), t("b")]));
+        assert_eq!(p("<a size:>1kb> b"), Node::And(vec![t("a"), p("size:>1kb"), t("b")]));
+        assert_eq!(p("!<path:child-count:>=3>"), Node::Not(Box::new(p("childcount:>=3"))));
         assert_eq!(p("a OR NOT"), Node::And(vec![t("a"), t("OR"), t("NOT")]), "words, as in Everything");
         assert_eq!(p("!a b"), Node::And(vec![Node::Not(Box::new(t("a"))), t("b")]));
         assert_eq!(p("<a|b> c"), Node::And(vec![Node::Or(vec![t("a"), t("b")]), t("c")]));

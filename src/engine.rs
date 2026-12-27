@@ -1244,7 +1244,7 @@ struct Updater {
     /// The volumes at the last look, and when to plan again after they changed.
     mounted: Mounts,
     replan: Vec<Instant>,
-    /// How often that was done because of a drive that can be read but isn't planned (see `look_at_drives`).
+    /// How often in a row that was done because of a drive that can be read but isn't planned (see `look_at_drives`).
     late: u8,
 }
 
@@ -1276,12 +1276,14 @@ impl Updater {
         self.plans.iter().any(|p| p.path.eq_ignore_ascii_case(root))
     }
 
-    /// Plans anew. A drive planned before that can't be asked just now (busy, locked) stays planned as it was, unless
-    /// Windows knows that it has gone: what is read of it, and what changes on it, isn't dropped for that.
+    /// Plans anew. A drive planned before that Windows couldn't say anything about just then, but that is there and can be
+    /// read, stays planned as it was: what is read of it, and what changes on it, isn't dropped for that. (One that is
+    /// locked, or a card reader without a card, isn't planned: its files are those of a drive that is away.)
     fn plan_again(&mut self) {
         let mounts = volumes::mounted();
         let gone = |p: &Plan| {
-            !self.opts.wants(&p.path, volumes::drive_type(&p.path)) || mounts.as_ref().is_some_and(|m| volumes::gone(m, &p.path, p.volume.as_deref()))
+            let there = self.opts.wants(&p.path, volumes::drive_type(&p.path)) && volumes::readable(&p.path);
+            !there || mounts.as_ref().is_some_and(|m| volumes::gone(m, &p.path, p.volume.as_deref()))
         };
         self.plans = with_busy(plan(&self.opts), &self.plans, gone);
     }
@@ -1412,6 +1414,9 @@ impl Updater {
             }
             None => {
                 self.held.remove(&path); // left out in the options while it was read, or gone
+                if self.seen.contains_key(&path) {
+                    self.replan.push(Instant::now() + Duration::from_secs(10)); // (or only busy: then it is read again)
+                }
                 return false;
             }
         }
@@ -1600,10 +1605,12 @@ impl Updater {
         }
         // A drive the index has that is there, but was locked or busy when it was planned: again once it can be read (not
         // for ever, if that doesn't help). Or it is planned by now, but hasn't been looked at: other requests plan as well.
+        // Or a card was taken out of its reader, which itself stays at its letter.
         let late: Vec<String> = self.eng.read().roots.iter().map(|r| r.path.clone()).filter(|r| is_letter(r) && !self.planned(r) && !volumes::gone(&self.mounted, r, None)).collect();
-        let late = self.late < 10 && late.iter().any(|r| volumes::readable(r));
-        self.late += late as u8;
-        if late || self.plans.iter().any(|p| !self.seen.contains_key(&p.path)) {
+        let late = late.iter().any(|r| volumes::readable(r));
+        self.late = if late { self.late.saturating_add(1) } else { 0 };
+        let empty = |p: &Plan| p.volume.is_some() && volumes::drive_type(&p.path) == DRIVE_REMOVABLE && !volumes::readable(&p.path);
+        if (late && self.late <= 10) || self.plans.iter().any(|p| !self.seen.contains_key(&p.path) || empty(p)) {
             self.replan.push(Instant::now());
         }
         let due = |t: &Instant| *t <= Instant::now();

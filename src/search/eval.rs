@@ -501,6 +501,8 @@ pub fn dupes_within(idx: &Index, hits: &Bits, d: Same) -> Bits {
         Same { ext: true, .. } => (SortKey::Ext, &|a, b| crate::index::eq_fold(ext(a), ext(b))),
         _ => (SortKey::Attr, &|a, b| idx.attr(a) == idx.attr(b)),
     };
+    // (There can be millions: with nothing else to compare, that isn't gathered for each.)
+    let alone = [d.name, d.size, d.modified, d.created, d.attr, d.ext].iter().filter(|&&on| on).count() == 1;
     // What has to be the same besides. (The same name has the same extension.)
     let one = |on: bool, v: u64| if on { v } else { 0 };
     let rest = |e: u32| {
@@ -523,7 +525,14 @@ pub fn dupes_within(idx: &Index, hits: &Bits, d: Same) -> Bits {
             while j < ids.len() && same(at(i), at(j)) {
                 j += 1;
             }
-            if j - i > 1 {
+            if j - i > 1 && alone {
+                for dirs in [false, true] {
+                    let group = || (i..j).map(at).filter(|&e| idx.is_dir(e) == dirs);
+                    if group().nth(1).is_some() {
+                        found.extend(group());
+                    }
+                }
+            } else if j - i > 1 {
                 let mut group: Vec<_> = (i..j).map(at).map(|e| (rest(e), e)).collect();
                 group.sort_unstable();
                 group.chunk_by(|a, b| a.0 == b.0).filter(|twins| twins.len() > 1).for_each(|twins| found.extend(twins.iter().map(|t| t.1)));

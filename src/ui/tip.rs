@@ -13,7 +13,8 @@ use super::list::send;
 pub struct Tip {
     hwnd: HWND,
     owner: HWND,
-    shown: bool,
+    /// What it shows now, and for which cell.
+    shown: Option<(String, (i32, i32))>,
 }
 
 impl Tip {
@@ -35,7 +36,7 @@ impl Tip {
                 std::ptr::null(),
             )
         };
-        let t = Tip { hwnd, owner, shown: false };
+        let t = Tip { hwnd, owner, shown: None };
         t.tool(TTM_ADDTOOLW, 0, "");
         t
     }
@@ -50,6 +51,11 @@ impl Tip {
     /// Shows `text` below the cell in which it is cut off (`cell`, on the screen), or above it if there is no room: over
     /// it, it would take the mouse from the list.
     pub fn show(&mut self, text: &str, cell: &RECT, font: HFONT) {
+        let what = Some((text.to_string(), (cell.left, cell.top)));
+        if self.shown == what {
+            return;
+        }
+        self.shown = what;
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         // SAFETY: plain calls with structs of our own.
         unsafe { GetMonitorInfoW(MonitorFromRect(cell, MONITOR_DEFAULTTONEAREST), &mut mi) };
@@ -66,11 +72,14 @@ impl Tip {
         let y = if cell.bottom + h <= work.bottom { cell.bottom } else { cell.top - h };
         send(self.hwnd, TTM_TRACKPOSITION, 0, (x as u16 as u32 | (y as u16 as u32) << 16) as isize);
         self.tool(TTM_TRACKACTIVATE, 1, text);
-        self.shown = true;
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.shown.is_some()
     }
 
     pub fn hide(&mut self) {
-        if std::mem::take(&mut self.shown) {
+        if self.shown.take().is_some() {
             self.tool(TTM_TRACKACTIVATE, 0, "");
         }
     }
