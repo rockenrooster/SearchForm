@@ -151,6 +151,8 @@ pub struct Status {
     pub unread: Vec<String>,
     /// The DrivePool pools that are indexed.
     pub pools: Vec<Plan>,
+    /// The updater ended after a panic: the index stays as it is, whatever changes, until SearchForm is started again.
+    pub stopped: bool,
     /// Drives that are in the index but not there now, with how many files and folders it has of each
     /// ([`Engine::forget`] takes them out).
     pub away: Vec<(String, u64)>,
@@ -306,7 +308,10 @@ impl Engine {
             .spawn(move || {
                 win::background_thread();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| updater(e2.clone(), rx, opts))).is_err() {
+                    // (Nothing is saved from here on: what it was doing may be done by half.)
                     win::log("the index updater stopped after a panic");
+                    e2.progress.lock().unwrap_or_else(|p| p.into_inner()).clear();
+                    e2.set_status(|s| s.stopped = true);
                 }
             })
             .expect("updater thread");
@@ -379,6 +384,13 @@ impl Engine {
         s.indexing = progress.iter().map(|(k, v)| (k.clone(), v.load(Ordering::Relaxed))).collect();
         s.indexing.sort();
         s
+    }
+
+    /// Up to where in this journal the index has the changes under `root`.
+    fn position(&self, root: &str, (volume, prefix): &(String, String)) -> Option<(u64, i64)> {
+        let idx = self.read();
+        let r = idx.roots.iter().find(|r| r.path == root)?;
+        r.sources.iter().find(|s| s.volume == *volume && s.prefix == *prefix).map(|s| (s.journal_id, s.next_usn))
     }
 
     fn care(&self) -> Care {
@@ -468,17 +480,18 @@ fn is_under(path: &[u8], root: &[u8]) -> bool {
     path.len() >= root.len() && path[..root.len()].eq_ignore_ascii_case(root) && (path.len() == root.len() || path[root.len()] == b'\\')
 }
 
-/// Reads one volume (or one folder on it, for a pool member): its MFT when it can be opened, else folder by folder.
-fn read_volume(volume: &str, part: Option<&str>, walk_path: &str, exclude: &[String], progress: &AtomicU64, stop: &AtomicBool) -> (Tree, Method) {
+/// Reads one volume (or one folder on it, for a pool member): its MFT when it has one (`ntfs`) and it can be opened, else
+/// folder by folder.
+fn read_volume(volume: &str, part: Option<&str>, walk_path: &str, ntfs: bool, exclude: &[String], progress: &AtomicU64, stop: &AtomicBool) -> (Tree, Method) {
     // The MFT: directly when this process may open the volume (administrator), else through the service.
-    let scan = match mft::VolumeDevice::open(volume) {
+    let scan = || match mft::VolumeDevice::open(volume) {
         Ok(dev) => Some(win::background_pool().install(|| mft::read(&dev, &|n| progress.store(n, Ordering::Relaxed)))),
         Err(_) => match mft::read_via_service(volume) {
             Err(e) if e.raw_os_error() == Some(2) => None, // no service
             r => Some(r),
         },
     };
-    if let Some(scan) = scan {
+    if let Some(scan) = ntfs.then(scan).flatten() {
         match scan {
             Ok(scan) => {
                 let top = match part {
@@ -591,7 +604,7 @@ fn index_root(eng: Arc<Engine>, plan: Plan, exclude: Vec<String>, from: Option<V
                     let (progress, stop) = (&progress, &eng.stop);
                     sc.spawn(move || {
                         win::background_thread();
-                        let (mut t, method) = read_volume(&m.volume, Some(&m.part), &m.path(), &[], progress, stop);
+                        let (mut t, method) = read_volume(&m.volume, Some(&m.part), &m.path(), true, &[], progress, stop);
                         // DrivePool's own bookkeeping folder in each pool part never shows in the pool.
                         if let Some(top) = t.listings.first_mut() {
                             let names = &top.names;
@@ -609,7 +622,7 @@ fn index_root(eng: Arc<Engine>, plan: Plan, exclude: Vec<String>, from: Option<V
         (scan::merge(parts.into_iter().map(|p| p.0).collect()), method, partial)
     } else {
         let (tree, method) = if let Some(vol) = &plan.volume {
-            read_volume(vol, None, &plan.path, &exclude, &progress, &eng.stop)
+            read_volume(vol, None, &plan.path, !plan.sources.is_empty(), &exclude, &progress, &eng.stop)
         } else {
             let skip = |p: &[u8]| is_excluded(&exclude, p);
             (scan::walk(plan.path.as_bytes(), 4, &eng.stop, &progress, &skip), Method::Folders)
@@ -628,6 +641,27 @@ fn index_root(eng: Arc<Engine>, plan: Plan, exclude: Vec<String>, from: Option<V
     ));
     if !eng.stop.load(Ordering::Relaxed) {
         eng.send(Job::Indexed { plan, tree, sources, method, partial });
+    }
+}
+
+/// Runs the reading of a root. If that panics (the log says why), the root is one that couldn't be read: tried again later,
+/// and what changes under it doesn't wait for ever.
+fn or_unread(eng: &Engine, plan: Plan, read: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).is_err() {
+        eng.send(Job::Indexed { plan, tree: Tree { failed: 1, ..Default::default() }, sources: Vec::new(), method: Method::Folders, partial: true });
+    }
+}
+
+/// Runs a watcher, and again if it panics (the log says why): `watch` is told whether it did, and so missed something.
+fn keep_watching(eng: &Engine, ended: &AtomicBool, watch: impl Fn(bool)) {
+    let mut again = false;
+    loop {
+        let heard = eng.bell.heard();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch(again))).is_ok() || ended.load(Ordering::Relaxed) {
+            return;
+        }
+        again = true;
+        eng.bell.wait(Duration::from_secs(60), heard);
     }
 }
 
@@ -1271,12 +1305,18 @@ impl Updater {
             let (eng, root, e2) = (self.eng.clone(), p.path.clone(), ended.clone());
             let thread = std::thread::Builder::new().name(format!("watch {root}"));
             let started = if source.0.is_empty() {
-                thread.spawn(move || watch_tree(eng, root, e2, false))
+                thread.spawn(move || keep_watching(&eng, &e2, |again| watch_tree(eng.clone(), root.clone(), e2.clone(), again)))
             } else {
                 let saved = from.iter().find(|s| s.volume == source.0 && s.prefix == source.1).map(|s| (s.journal_id, s.next_usn));
                 let now = if saved.is_some() { Now::Off } else { journal_now(&source.0) };
                 let start = if let Now::Active { id, next, .. } = now { Some((id, next)) } else { saved };
-                thread.spawn(move || watch_journal(eng, root, source, start, now == Now::Unknown, e2))
+                thread.spawn(move || {
+                    keep_watching(&eng, &e2, |again| {
+                        // (Again from where the index is.)
+                        let start = if again { eng.position(&root, &source) } else { start };
+                        watch_journal(eng.clone(), root.clone(), source.clone(), start, now == Now::Unknown || (again && start.is_none()), e2.clone())
+                    })
+                })
             };
             // (Not watched if that failed: the next look at the drives tries again.)
             if started.is_ok() {
@@ -1293,8 +1333,11 @@ impl Updater {
         self.running.insert(p.path.clone(), (Instant::now(), own));
         self.retry.remove(&p.path);
         self.put_off.remove(&p.path);
-        let (eng, p, exclude) = (self.eng.clone(), p.clone(), self.opts.exclude.clone());
-        std::thread::spawn(move || index_root(eng, p, exclude, from));
+        let (eng, plan, exclude) = (self.eng.clone(), p.clone(), self.opts.exclude.clone());
+        let read = move || or_unread(&eng, plan.clone(), || index_root(eng.clone(), plan, exclude, from));
+        if std::thread::Builder::new().name(format!("read {}", p.path)).spawn(read).is_err() {
+            or_unread(&self.eng, p.clone(), || panic!("no thread to read {}", p.path));
+        }
         true
     }
 
@@ -2195,6 +2238,42 @@ mod tests {
         u.leave("1:");
         assert!(reads(&mut u, "b"), "back after it was away");
         u.leave("1:");
+    }
+
+    /// What panics is said, and tried again.
+    #[test]
+    fn panics_are_not_the_end() {
+        let (mut u, rx) = idle_updater();
+        let p = drive("1:", "a", &[]);
+        u.plans = vec![p.clone()];
+        u.seen.insert("1:".into(), p.volume.clone());
+        u.running.insert("1:".into(), (Instant::now(), false));
+        u.eng.progress.lock().unwrap().insert("1:".into(), Arc::default());
+        or_unread(&u.eng, p, || panic!("(a test)"));
+        let Ok(Job::Indexed { plan, tree, sources, method, partial }) = rx.try_recv() else { panic!("nothing was said") };
+        assert!(!u.on_indexed(plan, tree, sources, method, partial));
+        let s = u.eng.status();
+        assert!(s.indexing.is_empty() && s.unread == ["1:"] && u.retry.contains_key("1:") && u.running.is_empty());
+        // A watcher goes on, and knows that it missed something.
+        let (times, ended) = (std::cell::Cell::new(0), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            let eng = u.eng.clone();
+            s.spawn(move || (0..200).for_each(|_| (std::thread::sleep(Duration::from_millis(20)), eng.bell.ring()).1)); // (it waits a minute)
+            keep_watching(&u.eng, &ended, |again| {
+                times.set(times.get() + 1);
+                assert_eq!(again, times.get() > 1);
+                assert!(times.get() == 3, "(a test)");
+            });
+        });
+        assert_eq!(times.get(), 3);
+        // The updater itself: the window is told, and closing doesn't wait or save.
+        let first = AtomicBool::new(true);
+        let db = std::env::temp_dir().join(format!("sf-engine-dead-{}.db", std::process::id()));
+        let eng = Engine::start(u.opts.clone(), db.clone(), Box::new(move || assert!(!first.swap(false, Ordering::Relaxed), "(a test)")));
+        until("it is said", || eng.status().stopped);
+        assert!(eng.status().indexing.is_empty());
+        eng.shutdown();
+        assert!(!db.exists());
     }
 
     /// A drive too busy to be followed is read again and again by itself, but not without end; one read for the user is

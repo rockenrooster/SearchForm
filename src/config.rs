@@ -2,6 +2,7 @@
 //! by hand. Written to a temporary file that then replaces the old one, so a crash can't corrupt it.
 
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 use crate::ui::list::Col;
@@ -211,7 +212,13 @@ impl Settings {
             let _ = fs::create_dir_all(d);
         }
         let tmp = p.with_extension("ini.tmp");
-        if fs::write(&tmp, self.render()).is_ok() {
+        // On the disk before it takes the old one's place: after a power cut that could be an empty file, without the
+        // exclusions and bookmarks.
+        let written = fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(self.render().as_bytes())?;
+            f.sync_all()
+        });
+        if written.is_ok() {
             let _ = fs::rename(&tmp, &p);
         }
     }

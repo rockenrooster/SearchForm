@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -15,7 +17,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use searchform::engine::{Engine, Query};
-use searchform::index::sort::SortKey;
+use searchform::index::sort::{Ids, SortKey};
 use searchform::index::{Index, NONE, filetime};
 use searchform::search::Mods;
 use searchform::win::{self, wide};
@@ -58,6 +60,11 @@ fn sort_of(n: u32) -> (SortKey, bool, u32) {
         2 => (SortKey::Name, true, 2),
         _ => (SortKey::Name, false, 1),
     }
+}
+
+/// Does SearchForm sort by what this number of Everything's says (and not by the nearest it has)?
+fn fast_sort(n: LPARAM) -> bool {
+    u32::try_from(n).is_ok_and(|n| n != 0 && sort_of(n).2 == n)
 }
 
 fn mods_of(flags: u32) -> Mods {
@@ -175,8 +182,8 @@ fn reply2(idx: &Index, ids: &[u32], total: usize, offset: u32, request: u32, sor
 }
 
 /// EVERYTHING_IPC_LISTW for a (version 1) QUERY: names and folders only.
-fn reply1(idx: &Index, ids: &[u32], all: &[u32], offset: u32) -> Vec<u8> {
-    let folders_total = all.iter().filter(|&&id| idx.is_dir(id)).count() as u32;
+fn reply1(idx: &Index, ids: &[u32], all: &Ids, offset: u32) -> Vec<u8> {
+    let folders_total = all.iter().filter(|&id| idx.is_dir(id)).count() as u32;
     let folders_here = ids.iter().filter(|&&id| idx.is_dir(id)).count() as u32;
     let n = ids.len() as u32;
     let mut head = Vec::new();
@@ -257,13 +264,19 @@ fn answer(hwnd: HWND, kind: usize, data: &[u8]) -> bool {
     let reply = if kind == COPYDATA_QUERY2W {
         reply2(&idx, &page, r.ids.len(), offset, request, sort_used)
     } else {
-        reply1(&idx, &page, &r.ids.to_vec(), offset)
+        reply1(&idx, &page, &r.ids, offset)
     };
     drop(idx);
-    let cds = COPYDATASTRUCT { dwData: reply_msg as usize, cbData: reply.len() as u32, lpData: reply.as_ptr() as *mut _ };
-    // SAFETY: the reply buffer outlives the synchronous send.
-    unsafe { SendMessageW(reply_hwnd as usize as HWND, WM_COPYDATA, hwnd as usize, &cds as *const COPYDATASTRUCT as isize) };
+    send(reply_hwnd as usize as HWND, hwnd, reply_msg as usize, &reply, 5000);
     true
+}
+
+/// Sends a client its reply. One that hangs is given up on (`patience`: milliseconds): waiting for it would keep this
+/// thread, and every other client, for good. (Windows has copied the reply for one that is only slow.)
+fn send(to: HWND, from: HWND, msg: usize, reply: &[u8], patience: u32) -> bool {
+    let cds = COPYDATASTRUCT { dwData: msg, cbData: reply.len() as u32, lpData: reply.as_ptr() as *mut _ };
+    // SAFETY: the reply outlives the synchronous send.
+    unsafe { SendMessageTimeoutW(to, WM_COPYDATA, from as usize, &cds as *const COPYDATASTRUCT as isize, SMTO_ABORTIFHUNG, patience, std::ptr::null_mut()) != 0 }
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -277,6 +290,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             401 => ENGINE.get().map_or(0, |e| e.status().loaded as LRESULT), // IS_DB_LOADED
             402 | 403 => 0,             // busy / is admin
             404 => 1,                   // is appdata
+            410 => fast_sort(lparam) as LRESULT, // IS_FAST_SORT
             411 => match lparam {       // IS_FILE_INFO_INDEXED
                 1..=4 | 6 => 1,         // size, folder size, date created, date modified, attributes
                 _ => 0,
@@ -306,9 +320,11 @@ pub fn start(engine: Arc<Engine>) -> impl FnOnce() {
     let _ = ENGINE.set(engine);
     let thread_hwnds = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
     let t2 = thread_hwnds.clone();
-    let handle = std::thread::Builder::new()
+    let (running, ended) = channel::<()>();
+    let _ = std::thread::Builder::new()
         .name("everything ipc".into())
         .spawn(move || {
+            let _running = running;
             let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
             let named = "EVERYTHING_TASKBAR_NOTIFICATION_(SearchForm)";
             let default = "EVERYTHING_TASKBAR_NOTIFICATION";
@@ -347,8 +363,7 @@ pub fn start(engine: Arc<Engine>) -> impl FnOnce() {
                     }
                 }
             }
-        })
-        .ok();
+        });
     move || {
         for h in thread_hwnds.iter() {
             let h = h.load(Ordering::Relaxed);
@@ -357,9 +372,8 @@ pub fn start(engine: Arc<Engine>) -> impl FnOnce() {
                 unsafe { PostMessageW(h as HWND, WM_QUIT, 0, 0) };
             }
         }
-        if let Some(h) = handle {
-            let _ = h.join();
-        }
+        // (Not for long: it may be waiting for a client that hangs, and the index is still to be saved.)
+        let _ = ended.recv_timeout(Duration::from_secs(1));
     }
 }
 
@@ -387,5 +401,51 @@ mod tests {
         assert_eq!(u64::from_le_bytes(reply[size_at..size_at + 8].try_into().unwrap()), 42);
         // the highlighted name doubles the literal '*'
         assert_eq!(u32_at(&reply, size_at + 8), 8);
+    }
+
+    #[test]
+    fn query1_counts_folders_and_files() {
+        use searchform::index::{Bits, sort};
+        let mut idx = Index::new();
+        let dir = Meta { attr: ATTR_DIR, ..Default::default() };
+        let r = idx.add_root("C:", dir);
+        let d = idx.push(r, b"Docs", dir);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            idx.push(d, name.as_bytes(), Meta::default());
+        }
+        let all = sort::ordered(&idx, &Bits::ones(idx.len()), SortKey::Name, false);
+        let reply = reply1(&idx, &[d, d + 1], &all, 1);
+        // Folders, files and all of them: in the results, then in this part of them, which begins at 1.
+        assert_eq!((0..7).map(|i| u32_at(&reply, i * 4)).collect::<Vec<_>>(), [2, 3, 5, 1, 1, 2, 1]);
+        assert_eq!((u32_at(&reply, 28), u32_at(&reply, 40)), (ITEM_FOLDER, 0));
+        let text = |at: usize| utf16_from(&reply[u32_at(&reply, at) as usize..]);
+        assert_eq!([text(32), text(36), text(44), text(48)], ["Docs", "C:", "a.txt", r"C:\Docs"]);
+    }
+
+    #[test]
+    fn sorts_it_has() {
+        let has: Vec<LPARAM> = (-1..30).filter(|&n| fast_sort(n)).collect();
+        // Not 9 and 10: by type name, for which the extension stands in.
+        assert_eq!(has, [1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16]);
+    }
+
+    /// A client whose window never answers doesn't keep SearchForm.
+    #[test]
+    fn a_client_that_hangs() {
+        let (made, window) = channel();
+        let (done, wait) = channel::<()>();
+        let client = std::thread::spawn(move || {
+            // SAFETY: a message-only window of this thread, which never looks at its messages.
+            let h = unsafe { CreateWindowExW(0, wide("STATIC").as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+            made.send(h as usize).unwrap();
+            let _ = wait.recv();
+            unsafe { DestroyWindow(h) };
+        });
+        let h = window.recv().unwrap() as HWND;
+        let t = std::time::Instant::now();
+        assert!(!h.is_null() && !send(h, std::ptr::null_mut(), 0, b"reply", 100));
+        assert!(t.elapsed() < Duration::from_secs(30));
+        drop(done);
+        client.join().unwrap();
     }
 }
