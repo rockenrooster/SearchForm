@@ -264,7 +264,7 @@ impl App {
         Query {
             text: text_of(self.edit),
             filter: FILTERS[s.filter.min(FILTERS.len() - 1)].1.to_string(),
-            mods: Mods { case: s.match_case, path: s.match_path, whole_word: s.whole_word, whole_name: false, regex: s.regex, diacritics: s.match_diacritics },
+            mods: Mods { case: s.match_case, path: s.match_path, whole_word: s.whole_word, regex: s.regex, diacritics: s.match_diacritics, ..Mods::default() },
             sort: s.sort,
             desc: s.sort_desc,
             refresh: false,
@@ -544,6 +544,9 @@ impl App {
         }
         let n = self.results.ids.len() as u64;
         let mut s = format!("{} {}", thousands(n), if n == 1 { "object" } else { "objects" });
+        if let Some(f) = &self.results.unknown {
+            return (format!("{s}   ·   there is no function {f} (F1 lists them)"), self.theme.error);
+        }
         if self.results.ids.unsorted() {
             s.push_str("   ·   sorting…");
         }
@@ -1382,10 +1385,11 @@ fn help(hwnd: HWND) {
          case:  path:  ww:  wfn:  diacritics:  regex:  file:  folder:\n\
          ext:jpg;png   size:>100mb   size:1mb..2mb   size:huge   (folders: total size)\n\
          dm:today   dm:last3days   dm:prevmonth   dm:2024   dm:>2024-05-01   dc:thisyear\n\
-         attrib:H   parent:c:\\windows   len:>50   depth:2   empty:   root:\n\
-         child:*.mkv   childcount:>100   (folders with these right in them)\n\
-         dupe:   sizedupe:   (duplicate names or sizes among the results)\n\
-         startwith:abc   endwith:.log\n\
+         parent:c:\\windows   (right in it)   ancestor:c:\\windows   (anywhere below)\n\
+         parentname:src   ancestorname:temp   location:\\users\\\n\
+         name:  stem:  prefix:  suffix:  startwith:abc  endwith:.log   len:>50   depth:2\n\
+         attrib:H   empty:   root:   child:*.mkv   childcount:>100   (what is right in a folder)\n\
+         dupe:   dupe:name;size   sizedupe:   unique:   (among the results)\n\
          audio:  video:  pic:  doc:  zip:  exe:\n\n\
          Enter opens, Ctrl+Enter opens the folder, Alt+Enter shows Properties,\n\
          Ctrl+Shift+C copies the path, Delete sends to the Recycle Bin.\n\

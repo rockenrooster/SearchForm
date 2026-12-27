@@ -68,7 +68,7 @@ fn fast_sort(n: LPARAM) -> bool {
 }
 
 fn mods_of(flags: u32) -> Mods {
-    Mods { case: flags & 1 != 0, whole_word: flags & 2 != 0, path: flags & 4 != 0, regex: flags & 8 != 0, diacritics: flags & 0x10 != 0, whole_name: false }
+    Mods { case: flags & 1 != 0, whole_word: flags & 2 != 0, path: flags & 4 != 0, regex: flags & 8 != 0, diacritics: flags & 0x10 != 0, ..Mods::default() }
 }
 
 fn push_u32(out: &mut Vec<u8>, v: u32) {

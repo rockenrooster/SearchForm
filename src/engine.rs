@@ -156,6 +156,8 @@ pub struct Results {
     pub highlights: Vec<Text>,
     /// The regular expressions among those that are about names.
     pub regexes: Vec<regex::bytes::Regex>,
+    /// A function the search asks for that there isn't (`width:`): that term finds nothing.
+    pub unknown: Option<String>,
     pub took: Duration,
 }
 
@@ -448,6 +450,7 @@ impl Engine {
                     r.ids = sort::ordered_for_search(&idx, &hits, q.sort, q.desc);
                     node.highlights(&mut r.highlights);
                     r.regexes = eval::regexes(&r.highlights);
+                    r.unknown = node.unknown_function().map(String::from);
                 }
                 Err(e) => r.error = Some(e),
             }

@@ -66,14 +66,19 @@ Needs Windows 10 (version 1809) or later, 64-bit.
 | `size:>1gb`, `size:1mb..10mb`, `size:huge` | by size, folders by their total size (`empty`, `tiny`, `small`, `medium`, `large`, `huge`, `gigantic`) |
 | `dm:today`, `dm:last3days`, `dm:prevweek`, `dm:2024-05`, `dc:>2024-01-01` | by date modified / created (`last` counts back from now, `prev` `this` `next` are calendar days, weeks, months, years) |
 | `attrib:H`, `attrib:!R` | by attributes (R H S D A C E ...) |
-| `parent:c:\windows` | directly in that folder |
+| `parent:c:\windows`, `ancestor:c:\windows` | directly in that folder; in it or any folder below |
+| `parentname:src`, `ancestorname:temp`, `location:\users\` | by the name of the folder it is in, of any folder above, by that folder's path |
 | `startwith:read`, `endwith:.log`, `wfn:desktop.ini` | name starts with, ends with, is |
+| `name:a`, `stem:a`, `prefix:cat`, `suffix:cat` | in the name only (also with *Match path* on), without its extension, at the start or the end of a word |
 | `len:>100`, `path:len:>259`, `depth:2`, `empty:`, `root:` | name length, path length, folder depth, empty folders, drives |
 | `child:*.mkv`, `childcount:>100` | folders by what is right in them (also `childfilecount:`, `childfoldercount:`) |
-| `dupe:`, `sizedupe:` | entries whose name (or size) another result shares: `ext:mp3 dupe:` finds duplicated songs |
+| `dupe:`, `sizedupe:`, `dupe:name;size` | entries whose name (size, both) another result shares: `ext:mp3 dupe:` finds duplicated songs. Also by `dm`, `dc`, `ext` and `attrib`; `unique:` finds those that share it with none |
 | `file:`, `folder:` | files only, folders only |
 | `audio:`, `video:`, `pic:`, `doc:`, `zip:`, `exe:` | kinds of files (also the filter button) |
 | `case:`, `path:`, `ww:`, `diacritics:`, `regex:` | match case, full path, whole words, accents, regular expression for one term (also `case:<a\|b>`) |
+
+Functions can be written with hyphens too, as in Everything: `date-modified:`, `child-count:`. The status line says so if
+there is no function of a name.
 
 The toggles next to the search box (and *Search* menu) set Match case (Ctrl+I), Whole word (Ctrl+B), Match path
 (Ctrl+U) and Regex (Ctrl+R) for the whole search; *Search* also has Match diacritics (Ctrl+M).
@@ -82,19 +87,30 @@ The toggles next to the search box (and *Search* menu) set Match case (Ctrl+I), 
 |---|---|
 | Enter / double-click | Open |
 | Ctrl+Enter | Open the folder, with the file selected |
-| Ctrl+C / Ctrl+Shift+C | Copy the files / copy their full paths |
+| Ctrl+C, Ctrl+X | Copy or cut the files, to paste them in Explorer |
+| Ctrl+Shift+C | Copy their full paths |
 | F2 | Rename |
-| Delete | Move to the Recycle Bin (Windows asks first if its Recycle Bin is set to) |
+| Delete / Shift+Delete | Move to the Recycle Bin (Windows asks first if its Recycle Bin is set to) / delete for good (it always asks) |
 | Alt+Enter | Properties |
+| Tab | From the search box to the list and back; F3, Ctrl+F or Alt+D: to the search box |
+| Ctrl+H, Alt+Down | Recent searches |
+| Ctrl+1 2 3 4 6 7 8 | Sort by name, path, size, extension, date modified, date created, attributes (again: the other way round) |
+| Ctrl++ / Ctrl+- / Ctrl+0, Ctrl+wheel | Larger, smaller, normal text |
+| Ctrl+T | Always on top |
 | Right-click | Explorer's context menu, with SearchForm's own items on top |
 | Drag | Drag the files out (to Explorer, an editor, a chat...) |
 | Ctrl+S | Export the results (Everything File List `.efu`, CSV, or full paths) |
 | Ctrl+D | Bookmark the search; *Bookmarks* lists them |
 | Esc | Clear the search; again to hide the window |
 
+A double-click in the *Path* column opens the file's folder; one on the line between two column titles makes the column fit.
+
 *Tools > Options* has the folders never to index: paths, or just a name (`node_modules`, `.git`) for all folders called
 so; a right-click on a folder in the results adds it there. It also puts "Search here with SearchForm" in Explorer's
 right-click menu of folders and drives.
+
+Files on a drive that isn't connected are still found, in a lighter grey. *Tools > Options* lists such drives: untick one
+to take its files out of the index. (Mounted images and other NTFS drives without a change journal leave it when they go.)
 
 ## StableBit DrivePool
 
@@ -172,9 +188,14 @@ about half as long.
   1 GB for the same drives): each different name once, sizes and dates in 4 bytes, attributes in 1, each sort order
   in 3. What a folder holds follows it, so that takes next to nothing.
 - One thread changes the index; searches run in parallel on every core and never wait for a scan.
+- While nobody searches, changed folders are looked at every few seconds, each once. The window searches again when files
+  change only as long as it can be seen: not minimized, behind others, on another desktop or behind the lock screen. On a
+  busy PC with 10.7 million files and folders that costs 0.3 seconds of one core a minute in the tray, and 1 second with
+  the window open behind others.
 - Changes are read from the drives' USN change journals (the unprivileged read any user may do) and the changed
   folders listed again, in batches; drives without a journal (FAT, exFAT, ReFS, network shares, folders you add) are
-  watched with `ReadDirectoryChangesW`. A journal that was reset or overrun means that drive is read again.
+  watched with `ReadDirectoryChangesW`. A journal that was reset or overrun means that drive is read again: at once the
+  first time, then at most once a minute and a twentieth of the time.
 - Single instance; starting it again shows the window. Explorer restarts bring the tray icon back.
 
 </details>
@@ -220,6 +241,7 @@ Windows SDK, PowerShell 7, and Inno Setup 6 for the installer.
 
 ```powershell
 cargo test; cargo clippy -- -D warnings
+.\scripts\verify.ps1            # those, the build, and random changes to real folders, at the same time
 .\build.ps1 -NoIncrement        # artifacts\: SearchForm.exe, SearchForm-Setup.exe, the signed manifest
 .\release.ps1                   # next version: tests, builds, commits, tags v<version>, pushes (notes: CHANGELOG.md)
 scripts\make-icon.ps1 -Preview  # redraw assets\SearchForm.ico

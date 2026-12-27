@@ -17,26 +17,35 @@ the window, tray, service and updater are the binary (`src/main.rs`).
   evaluation (`eval.rs`: compile, bulk scans of the different names and then the entries that have them, column scans
   (`Bits::of`), per-candidate filtering for AND; a path is matched name by name, from its drive down if it starts
   with one, never built for all entries). The test `a_base_and_a_tail_are_one_index` holds all of it against an
-  index never laid out: add every new kind of search to its list.
+  index never laid out: add every new kind of search to its list, and to those of `random_searches`. `answers.rs` holds
+  the answers of 420 searches (`tests/searches.txt`, on the files of `examples/shared/files.rs`): how those that are meant
+  to change are written again is said there.
 - `src/fs/`: volumes and DrivePool pools (`volumes.rs`), folder listing and parallel walk and pool merge (`scan.rs`),
   the MFT reader plus the service's wire format (`mft.rs`), unprivileged USN journal reads (`journal.rs`),
   `ReadDirectoryChangesW` (`watch.rs`).
 - `src/engine.rs`: the running index: load, plan roots, index (MFT, service, or walk), journal watchers, folder
   rescans, order folding, `tidy` (lays the index out anew), saves (at exit, at a Windows shutdown, once a day, or
-  every two hours without the service). One updater thread is the only writer. A folder is read whole only if it was
+  every two hours without the service). One updater thread is the only writer. How soon changes are looked at depends on
+  who would notice (`Care`; `Query::refresh` marks the window's own searches). A journal's position in the index only moves
+  over what has been looked at (`Span`), and a drive that is away, busy or half read never costs the index its files:
+  `up_to_date`, `there` and `gone` decide, with tests that need no drives. A folder is read whole only if it was
   renamed into its name: DrivePool keeps "creating" folders the pool has long had, on its other disks.
-- `src/ui/`: the window (`mod.rs`), menu bar (`menu.rs`), list painting (`list.rs`), Explorer integration
-  (`shell.rs`), Options (`options.rs`), tray (`tray.rs`), colours and fonts (`theme.rs`, light only).
+- `src/ui/`: the window (`mod.rs`; what keys do: `shortcut`), menu bar (`menu.rs`), list painting (`list.rs`), its
+  tooltip (`tip.rs`), Explorer integration (`shell.rs`), Options (`options.rs`), tray (`tray.rs`), colours and fonts
+  (`theme.rs`, light only).
 - `src/ipc.rs`: Everything's IPC server. `src/service.rs`: the fast indexing service (a volume's MFT, or one folder the
   user can't open: `scan::list_dir` and `journal::folder_path` ask it when Windows denies access; the wire format is in
   `mft.rs`, and older services refuse what they don't know). `src/update/`: SwitchForm's signed updater.
   `installer/SearchForm.iss`, `build.ps1`, `release.ps1`, `.github/workflows/`.
+- `scripts/verify.ps1`: tests, lints, the build of what ships and the soak, side by side; `release.ps1` uses it. GitHub
+  tests a release as it ships while it builds it.
 - `examples/probe.rs` (measure on this PC; `probe measure <copy of index.db> ...` compares two builds on one index),
-  `examples/bench.rs` (SearchForm vs Everything through IPC), `examples/compare.rs` (380 searches on the same test
-  files in Everything and in the engine: run it after any change to `src/search`; what still differs is meant to:
-  empty alternatives, a stray `>`, accents in `dupe:`, a few kinds of files; without Everything, `--answers` lists what
-  the engine finds, to diff with an earlier version's build), `examples/soak.rs` (random changes,
-  kills and restarts, then the index against the disk: run it after any change to the engine or `src/fs`),
+  `examples/idle.rs` (the processor time it takes while nobody uses it: two builds only compare side by side),
+  `examples/bench.rs` (SearchForm vs Everything through IPC), `examples/compare.rs` (the searches of
+  `tests/searches.txt` on real files in Everything and in the engine; what still differs is meant to: empty alternatives,
+  a stray `>`, accents in `dupe:`, a few kinds of files), `examples/soak.rs` (random changes,
+  kills and restarts, then the index against the disk: run it after any change to the engine or `src/fs`, in a folder and
+  with `drive`, with several seeds at once),
   `examples/diff.rs` (what the running Everything has that the running SearchForm lacks; it found the protected
   folders 0.1.0.2 didn't follow).
 

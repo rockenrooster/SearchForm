@@ -4,11 +4,12 @@
 //! - `*` and `?` are wildcards; a term with a wildcard matches the whole name.
 //! - A term with `\` (or `c:`) matches the full path; there, `*` stays within one folder's name and `**` doesn't.
 //! - Letters match with or without their marks (`uber` finds `über`) unless `diacritics:` is on.
-//! - Modifiers: `case:` `path:` `ww:` `wfn:` `regex:` `diacritics:` (each also with `no`), `file:` `folder:`; also
-//!   before a group.
-//! - Functions: `ext:` `size:` `dm:` `dc:` `attrib:` `parent:` `len:` `depth:` `startwith:` `endwith:` `empty:`
-//!   `root:` `child:` `childcount:` `childfilecount:` `childfoldercount:` `dupe:` `sizedupe:`, and the macros `audio:`
-//!   `zip:` `doc:` `exe:` `pic:` `video:`.
+//! - Modifiers: `case:` `path:` `ww:` `prefix:` `suffix:` `wfn:` `regex:` `diacritics:` (each also with `no`), `file:`
+//!   `folder:`; also before a group.
+//! - Functions: `ext:` `size:` `dm:` `dc:` `attrib:` `name:` `stem:` `parentname:` `ancestorname:` `location:` `parent:`
+//!   `ancestor:` `len:` `depth:` `startwith:` `endwith:` `empty:` `root:` `child:` `childcount:` `childfilecount:`
+//!   `childfoldercount:` `dupe:` `sizedupe:` `unique:`, and the macros `audio:` `zip:` `doc:` `exe:` `pic:` `video:`.
+//! - Their names can be written with hyphens: `date-modified:`, `child-count:`.
 
 #[cfg(test)]
 mod answers;
@@ -23,6 +24,9 @@ pub struct Mods {
     pub case: bool,
     pub path: bool,
     pub whole_word: bool,
+    /// Only where a word starts, or only where one ends (a whole word is both).
+    pub prefix: bool,
+    pub suffix: bool,
     pub whole_name: bool,
     pub regex: bool,
     /// Letters with marks (and `ø`, `ß`...) are letters of their own, not others as well.
@@ -37,10 +41,22 @@ pub enum TextKind {
     EndsWith,
 }
 
+/// What of an entry a text is looked for in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Of {
+    /// Its name, or its path if the text looks like one (see [`Text::on_path`]).
+    Any,
+    /// Its name, whatever the text looks like.
+    Name,
+    /// The name without its extension (a folder has none).
+    Stem,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Text {
     pub text: String,
     pub kind: TextKind,
+    pub of: Of,
     pub mods: Mods,
 }
 
@@ -52,17 +68,39 @@ impl Text {
     /// Matched against the full path rather than the name: with a `\`, a drive (`c:`), or a `**`, which spans folders.
     pub fn on_path(&self) -> bool {
         let t = &self.text;
-        self.mods.path || (!self.mods.regex && (t.contains(['\\', '/']) || t.as_bytes().get(1) == Some(&b':') || t.contains("**")))
+        self.of == Of::Any && (self.mods.path || !self.mods.regex && (t.contains(['\\', '/']) || t.as_bytes().get(1) == Some(&b':') || t.contains("**")))
     }
 }
 
-/// What makes entries duplicates of each other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dupe {
-    /// The same name (case-insensitively).
-    Name,
-    /// The same size.
-    Size,
+/// What makes entries duplicates of each other: that all of these are the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Same {
+    /// (In either case.)
+    pub name: bool,
+    pub size: bool,
+    pub ext: bool,
+    pub modified: bool,
+    pub created: bool,
+    pub attr: bool,
+}
+
+impl Same {
+    /// `name;size`; nothing: the name.
+    fn parse(v: &str) -> Option<Same> {
+        let mut s = Same::default();
+        for part in v.split([';', ',']).map(str::trim).filter(|p| !p.is_empty()) {
+            *match &key(part)[..] {
+                "name" => &mut s.name,
+                "size" => &mut s.size,
+                "ext" | "extension" => &mut s.ext,
+                "dm" | "datemodified" => &mut s.modified,
+                "dc" | "datecreated" => &mut s.created,
+                "attrib" | "attributes" | "attr" => &mut s.attr,
+                _ => return None,
+            } = true;
+        }
+        Some(if s == Same::default() { Same { name: true, ..s } } else { s })
+    }
 }
 
 /// What is counted in a folder.
@@ -94,7 +132,13 @@ pub enum Leaf {
     File,
     /// Direct children of this folder.
     Parent(String),
-    /// Length of the name (true: of the full path) in characters, inclusive.
+    /// Everything in this folder, and in those in it.
+    Under(String),
+    /// What is directly in the folders that match this.
+    In(Box<Node>),
+    /// Everything below the folders that match this.
+    Below(Box<Node>),
+    /// Length of the name (true: of the full path), inclusive: in UTF-16 units, as Windows counts.
     Len(u64, u64, bool),
     /// Folders above the entry (a drive has 0), inclusive.
     Depth(u64, u64),
@@ -105,8 +149,8 @@ pub enum Leaf {
     /// Folders with nothing in them.
     Empty,
     Root,
-    /// Entries sharing a name or size with another result of the same search.
-    Dupe(Dupe),
+    /// Entries that share all of this with another result of the same search; true: those that don't.
+    Dupe(Same, bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,8 +193,30 @@ impl Node {
     pub fn highlights(&self, out: &mut Vec<Text>) {
         match self {
             Node::Leaf(Leaf::Text(t)) => out.push(t.clone()),
+            // (What is above a file shows in its path.)
+            Node::Leaf(Leaf::In(x) | Leaf::Below(x)) => {
+                let from = out.len();
+                x.highlights(out);
+                out[from..].iter_mut().for_each(|t| (t.of, t.mods.path) = (Of::Any, true));
+            }
             Node::And(v) | Node::Or(v) => v.iter().for_each(|n| n.highlights(out)),
             _ => {}
+        }
+    }
+}
+
+impl Node {
+    /// The name of a function that a search asks for and that there isn't, with its colon. (Such a term finds nothing: no
+    /// file has a `:` in its name.)
+    pub fn unknown_function(&self) -> Option<&str> {
+        match self {
+            Node::Leaf(Leaf::Text(t)) if !t.mods.regex => {
+                let (name, _) = t.text.split_once(':')?;
+                (name.len() > 1 && name.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')).then(|| &t.text[..=name.len()])
+            }
+            Node::Leaf(Leaf::Child(x) | Leaf::In(x) | Leaf::Below(x)) | Node::Not(x) => x.unknown_function(),
+            Node::And(v) | Node::Or(v) => v.iter().find_map(Node::unknown_function),
+            _ => None,
         }
     }
 }
@@ -195,7 +261,7 @@ pub fn parse_at(query: &str, defaults: Mods, clock: &dyn Fn() -> Clock) -> Resul
         if q.is_empty() {
             return Ok(Node::All);
         }
-        return Ok(Node::Leaf(Leaf::Text(Text { text: q.to_string(), kind: TextKind::Contains, mods: defaults })));
+        return Ok(text_node(q.to_string(), defaults));
     }
     Parser { s: query.as_bytes(), i: 0, clock }.and(defaults, false)
 }
@@ -314,7 +380,7 @@ fn in_regex(raw: &[u8]) -> bool {
     let text = String::from_utf8_lossy(raw);
     let (mut rest, mut mods) = (&text[..], Mods::default());
     while let Some((name, after)) = rest.split_once(':') {
-        if !apply_modifier(&name.to_ascii_lowercase(), &mut mods, &mut Vec::new()) {
+        if !apply_modifier(&key(name), &mut mods, &mut Vec::new()) {
             break;
         }
         rest = after;
@@ -328,7 +394,7 @@ fn modifiers_only(text: &str, mut mods: Mods) -> Option<(Mods, Node)> {
     let mut filters = Vec::new();
     while !rest.is_empty() {
         let (name, after) = rest.split_once(':')?;
-        if !apply_modifier(&name.to_ascii_lowercase(), &mut mods, &mut filters) {
+        if !apply_modifier(&key(name), &mut mods, &mut filters) {
             return None;
         }
         rest = after;
@@ -336,22 +402,31 @@ fn modifiers_only(text: &str, mut mods: Mods) -> Option<(Mods, Node)> {
     Some((mods, Node::and(filters)))
 }
 
+/// The name of a function, modifier or property as it is compared: in small letters, without hyphens.
+fn key(name: &str) -> String {
+    name.to_ascii_lowercase().replace('-', "")
+}
+
 fn apply_modifier(name: &str, mods: &mut Mods, filters: &mut Vec<Node>) -> bool {
     match name {
         "case" => mods.case = true,
         "nocase" => mods.case = false,
-        "path" => mods.path = true,
-        "nopath" => mods.path = false,
+        "path" | "fullpath" => mods.path = true,
+        "nopath" | "nofullpath" => mods.path = false,
         "ww" | "wholeword" | "wholewords" => mods.whole_word = true,
         "noww" | "nowholeword" | "nowholewords" => mods.whole_word = false,
-        "wfn" | "wholefilename" | "exact" => mods.whole_name = true,
-        "nowfn" | "nowholefilename" => mods.whole_name = false,
+        "prefix" => mods.prefix = true,
+        "noprefix" => mods.prefix = false,
+        "suffix" => mods.suffix = true,
+        "nosuffix" => mods.suffix = false,
+        "wfn" | "wholefilename" | "exact" | "whole" | "entire" => mods.whole_name = true,
+        "nowfn" | "nowholefilename" | "noexact" | "nowhole" | "noentire" => mods.whole_name = false,
         "regex" => mods.regex = true,
         "noregex" => mods.regex = false,
         "file" | "files" => filters.push(Node::Leaf(Leaf::File)),
         "folder" | "folders" => filters.push(Node::Leaf(Leaf::Folder)),
-        "diacritics" => mods.diacritics = true,
-        "nodiacritics" => mods.diacritics = false,
+        "diacritics" | "diac" => mods.diacritics = true,
+        "nodiacritics" | "nodiac" => mods.diacritics = false,
         "ascii" | "utf8" => {}
         _ => return false,
     }
@@ -359,10 +434,14 @@ fn apply_modifier(name: &str, mods: &mut Mods, filters: &mut Vec<Node>) -> bool 
 }
 
 fn text_node(text: String, mods: Mods) -> Node {
+    text_of(Of::Any, text, mods)
+}
+
+fn text_of(of: Of, text: String, mods: Mods) -> Node {
     if text.is_empty() {
         return Node::All;
     }
-    Node::Leaf(Leaf::Text(Text { text, kind: TextKind::Contains, mods }))
+    Node::Leaf(Leaf::Text(Text { text, kind: TextKind::Contains, of, mods }))
 }
 
 /// Strips one pair of surrounding quotes from a function's value.
@@ -384,7 +463,7 @@ fn interpret(text: &str, mods: Mods, clock: &dyn Fn() -> Clock) -> Result<Node, 
     let Some((name, value)) = text.split_once(':') else {
         return Ok(text_node(text.to_string(), mods));
     };
-    let lname = name.to_ascii_lowercase();
+    let lname = key(name);
     let mut m = mods;
     let mut filters = Vec::new();
     if apply_modifier(&lname, &mut m, &mut filters) {
@@ -394,6 +473,9 @@ fn interpret(text: &str, mods: Mods, clock: &dyn Fn() -> Clock) -> Result<Node, 
     }
     let v = unquote(value);
     let leaf = |l: Leaf| Ok(Node::Leaf(l));
+    let length = |path: bool| values(name, v, |v| parse_number_range(v).map(|(lo, hi)| Leaf::Len(lo, hi, path)));
+    let folder = || v.trim_end_matches(['\\', '/']).to_string();
+    let twins = |what: &str, unique: bool| Same::parse(what).map(|s| Node::Leaf(Leaf::Dupe(s, unique))).ok_or_else(|| format!("{name}: can't read \"{v}\""));
     let date = |of: DateField| values(name, v, |v| parse_date_range_with(v, &clock()).map(|(lo, hi)| Leaf::Date(of, lo, hi)));
     match lname.as_str() {
         "ext" => Ok(ext_node(v)),
@@ -436,9 +518,17 @@ fn interpret(text: &str, mods: Mods, clock: &dyn Fn() -> Clock) -> Result<Node, 
             }
             leaf(Leaf::Attr(must, must_not))
         }
-        "parent" | "infolder" | "nosubfolders" => leaf(Leaf::Parent(v.trim_end_matches(['\\', '/']).to_string())),
-        "len" => values(name, v, |v| parse_number_range(v).map(|(lo, hi)| Leaf::Len(lo, hi, m.path))),
-        "depth" | "parents" => values(name, v, |v| parse_number_range(v).map(|(lo, hi)| Leaf::Depth(lo, hi))),
+        "name" => Ok(text_of(Of::Name, v.to_string(), m)),
+        "stem" => Ok(text_of(Of::Stem, v.to_string(), m)),
+        "parentname" => Ok(above(text_of(Of::Name, v.to_string(), m), Leaf::In)),
+        "ancestorname" => Ok(above(text_of(Of::Name, v.to_string(), m), Leaf::Below)),
+        "location" | "loc" => Ok(above(text_node(v.to_string(), Mods { path: true, ..m }), Leaf::In)),
+        "parent" | "infolder" | "nosubfolders" => leaf(Leaf::Parent(folder())),
+        "ancestor" => leaf(Leaf::Under(folder())),
+        "len" => length(m.path),
+        "namelen" | "namelength" => length(false),
+        "fullpathlen" | "fullpathlength" => length(true),
+        "depth" | "parents" | "parentcount" => values(name, v, |v| parse_number_range(v).map(|(lo, hi)| Leaf::Depth(lo, hi))),
         "childcount" => values(name, v, |v| parse_number_range(v).map(|(lo, hi)| Leaf::Children(Count::All, lo, hi))),
         "childfilecount" => values(name, v, |v| parse_number_range(v).map(|(lo, hi)| Leaf::Children(Count::Files, lo, hi))),
         "childfoldercount" => values(name, v, |v| parse_number_range(v).map(|(lo, hi)| Leaf::Children(Count::Folders, lo, hi))),
@@ -447,9 +537,13 @@ fn interpret(text: &str, mods: Mods, clock: &dyn Fn() -> Clock) -> Result<Node, 
         "startwith" | "startswith" => Ok(kind_node(v, TextKind::StartsWith, m)),
         "endwith" | "endswith" => Ok(kind_node(v, TextKind::EndsWith, m)),
         "empty" => leaf(Leaf::Empty),
-        "dupe" | "namedupe" if v.is_empty() || v.eq_ignore_ascii_case("name") => leaf(Leaf::Dupe(Dupe::Name)),
-        "dupe" if v.eq_ignore_ascii_case("size") => leaf(Leaf::Dupe(Dupe::Size)),
-        "sizedupe" => leaf(Leaf::Dupe(Dupe::Size)),
+        "dupe" => twins(v, false),
+        "unique" => twins(v, true),
+        "namedupe" => twins("name", false),
+        "sizedupe" => twins("size", false),
+        "dmdupe" => twins("dm", false),
+        "dcdupe" => twins("dc", false),
+        "attribdupe" => twins("attrib", false),
         "root" => leaf(Leaf::Root),
         _ => Ok(text_node(text.to_string(), mods)),
     }
@@ -459,7 +553,12 @@ fn kind_node(v: &str, kind: TextKind, mods: Mods) -> Node {
     if v.is_empty() {
         return Node::All;
     }
-    Node::Leaf(Leaf::Text(Text { text: v.to_string(), kind, mods }))
+    Node::Leaf(Leaf::Text(Text { text: v.to_string(), kind, of: Of::Any, mods }))
+}
+
+/// What is `within` the folders that match `x`; everything, while that is still empty.
+fn above(x: Node, within: impl Fn(Box<Node>) -> Leaf) -> Node {
+    if x == Node::All { x } else { Node::Leaf(within(Box::new(x))) }
 }
 
 /// `audio:beatles` = audio files named like "beatles".
@@ -473,7 +572,7 @@ mod tests {
 
     #[test]
     fn odd_whitespace_and_empty_alternatives() {
-        let text = |s: &str| Node::Leaf(Leaf::Text(Text { text: s.into(), kind: TextKind::Contains, mods: Mods::default() }));
+        let text = |s: &str| text_node(s.into(), Mods::default());
         // A page break pasted from a document ends a term, as a space does (and the parser gets past it).
         assert_eq!(parse("a\u{c}b \u{c}", Mods::default()).unwrap(), Node::And(vec![text("a"), text("b")]));
         for q in ["jpg||png", "|jpg|png", "jpg|png|"] {
@@ -515,9 +614,13 @@ mod tests {
         assert_eq!(p("len:1;!=3"), Node::Or(vec![Node::Leaf(Leaf::Len(1, 1, false)), Node::Not(Box::new(Node::Leaf(Leaf::Len(3, 3, false))))]));
         assert!(matches!(p("ext:do?"), Node::And(v) if v.len() == 2));
         assert_eq!(p("attrib:H!S"), Node::Leaf(Leaf::Attr(0x2, 0x4)));
-        assert_eq!(p("dupe:"), Node::Leaf(Leaf::Dupe(Dupe::Name)));
-        assert_eq!(p("sizedupe:"), Node::Leaf(Leaf::Dupe(Dupe::Size)));
-        assert_eq!(p("dupe:size"), Node::Leaf(Leaf::Dupe(Dupe::Size)));
+        let (by_name, by_size) = (Same { name: true, ..Same::default() }, Same { size: true, ..Same::default() });
+        assert_eq!(p("dupe:"), Node::Leaf(Leaf::Dupe(by_name, false)));
+        assert_eq!(p("sizedupe:"), Node::Leaf(Leaf::Dupe(by_size, false)));
+        assert_eq!(p("dupe:size"), Node::Leaf(Leaf::Dupe(by_size, false)));
+        assert_eq!(p("unique:Size;name"), Node::Leaf(Leaf::Dupe(Same { size: true, ..by_name }, true)));
+        assert_eq!(p("dupe:size;"), p("dupe:size"), "the next one is still to be typed");
+        assert!(parse("dupe:colour", Mods::default()).is_err());
         assert_eq!(p(r"parent:C:\Windows\"), Node::Leaf(Leaf::Parent(r"C:\Windows".into())));
         assert_eq!(p("c:\\windows"), t("c:\\windows"));
         assert_eq!(p("http://x"), t("http://x"));
@@ -529,5 +632,42 @@ mod tests {
         let rx = Mods { regex: true, ..Default::default() };
         assert_eq!(p("regex:^(a|b)<x>$ c"), Node::And(vec![text_node("^(a|b)<x>$".into(), rx), t("c")]), "its own | < >");
         assert_eq!(p("regex:<a|b>"), Node::Or(vec![text_node("a".into(), rx), text_node("b".into(), rx)]));
+    }
+
+    #[test]
+    fn other_names_for_the_same() {
+        for (one, other) in [
+            ("child-count:3", "childcount:3"),
+            ("Date-Modified:2020", "dm:2020"),
+            ("whole-words:a", "ww:a"),
+            ("no-case:a", "nocase:a"),
+            ("start-with:a", "startwith:a"),
+            ("whole:a.txt", "wfn:a.txt"),
+            ("entire:a.txt", "wfn:a.txt"),
+            ("diac:e", "diacritics:e"),
+            ("namelen:>3", "len:>3"),
+            ("path:name-length:>3", "len:>3"),
+            ("full-path-length:>3", "path:len:>3"),
+            ("parent-count:2", "depth:2"),
+            ("fullpath:a", "path:a"),
+            ("loc:a", "location:a"),
+            ("dupe:date-modified;Size", "dupe:size;dm"),
+            ("name-dupe:", "dupe:name"),
+        ] {
+            assert_eq!(p(one), p(other), "{one}");
+        }
+        assert_eq!(p("name:"), Node::All, "while the text is still to be typed");
+        assert_eq!(p("location: parentname:"), Node::All);
+    }
+
+    #[test]
+    fn functions_there_are_not() {
+        let unknown = |q: &str| p(q).unknown_function().map(String::from);
+        for (q, name) in [("width:>100", "width:"), ("a|!date-accessed:today", "date-accessed:"), ("child:foo:x", "foo:"), ("path:foo:x", "foo:"), ("<a <http://b>>", "http:")] {
+            assert_eq!(unknown(q).as_deref(), Some(name), "{q}");
+        }
+        for q in ["", "a", "c:", r"c:\a", "ext:txt", "regex:foo:x", "a:b", "12:30", ":x", "dm:2020-05-06t12:30"] {
+            assert_eq!(unknown(q), None, "{q}");
+        }
     }
 }

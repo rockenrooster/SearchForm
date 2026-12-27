@@ -2,6 +2,58 @@
 
 Each release's notes; the release workflow copies a version's section onto its GitHub release.
 
+## 0.1.0.5
+
+- SearchForm takes much less processor time while nobody uses it: half in the tray, a ninth with its window open behind
+  others (measured side by side on a busy PC with 10.7 million files and folders: 0.25 seconds of one core a minute
+  instead of 0.53, and 0.9 instead of 8). It looks at changed folders less often while nobody searches, and opens each
+  only once; the window doesn't search again while it is minimized, behind others, on another desktop or behind the lock
+  screen.
+- Drives that come and go:
+  - Another drive at a letter that one had before (a USB stick, a mounted image) is read. If it had no change journal,
+    SearchForm took it for the first one and showed that one's files until its next start.
+  - A mounted image leaves the index when it goes. Other drives keep their files in it while they aren't connected: these
+    are lighter in the list now, and opening one says why that can't be. ***Tools > Options* lists such drives; untick one
+    to take its files out of the index.** Before, nothing could.
+  - A drive that vanishes while it is read, or a DrivePool pool that loses a disk for a moment, doesn't lose its files.
+- A drive without a change journal that is written to all the time was read again and again without a pause, and the whole
+  index saved after each time. Now it is read again once a minute at most, less often if that takes long, and the index is
+  saved every quarter of an hour at most.
+- **Updating SearchForm no longer asks you to update the fast indexing service as well**, unless the service itself has
+  changed. (It hasn't this time.)
+
+New in the window:
+- Tab goes from the search box to the list and back. Ctrl+X cuts files, Shift+Delete deletes them for good, Ctrl+1 to 8
+  sort, Ctrl+T keeps the window on top, Ctrl++ and Ctrl+- (or Ctrl and the wheel) change the size of the text, Ctrl+H lists
+  recent searches: Everything's keys. The README and the menus have all of them.
+- The keyboard stays where it was. After Windows had asked something, or a look at another window, it was always back in
+  the search box, so that the next Delete or arrow key went there.
+- The row under the mouse is highlighted, and what is selected shows whether the keyboard is in the list. A name or path
+  that doesn't fit shows whole when the mouse rests on it. A double-click in the *Path* column opens the file's folder; one
+  on the line between two column titles makes the column fit. What a `regex:` matches is bold too.
+- *Tools > Options* can be used with the keyboard alone. Screen readers get every column of the list.
+
+New in searches, as in Everything 1.5:
+- `name:`, `stem:` (without the extension), `prefix:` and `suffix:` (at the start or end of a word); `parentname:`,
+  `ancestorname:` and `location:` for the folders a file is in; `ancestor:c:\work` for everything below a folder.
+- `dupe:name;size` finds what has the same name and size (also `dm`, `dc`, `ext`, `attrib`), `unique:` what shares its name
+  with no other result.
+- Functions can be written with hyphens (`date-modified:`, `child-count:`). If there is no function of a name, the status
+  line says so.
+- `len:` counts as Windows does: an emoji is two characters.
+
+Also fixed:
+- When SearchForm tidied up its index (at most every two hours, or after reading a drive) while files were selected, other
+  files could be selected after that. Now none are.
+- A program that asked SearchForm something through Everything's IPC and then hung kept it from answering others, and from
+  closing: the index wasn't saved, and an update couldn't go on.
+- After a power cut right after a change of the options, all of them could be lost, with the bookmarks.
+- With over 100,000 files selected, their size was shown as 0 KB. The two texts of the status line no longer overlap in a
+  small window.
+- The window keeps its place if the taskbar is at the top or left of the screen, is maximized again if it was closed while
+  minimized, and can't be made too small on displays with a high resolution.
+- If SearchForm stops following files after an error, it says so. Until now it only stopped.
+
 ## 0.1.0.4
 
 - The index takes a third less memory (250 MB less for 11.7 million files and folders) and a third less disk space

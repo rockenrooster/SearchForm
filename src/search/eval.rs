@@ -16,10 +16,10 @@ use rayon::prelude::*;
 use regex::bytes::{Regex, RegexBuilder};
 
 use super::simd::Needle;
-use super::{Count, DateField, Dupe, Leaf, Mods, Node, Text, TextKind};
+use super::{Count, DateField, Leaf, Mods, Node, Of, Same, Text, TextKind};
 use crate::index::names::List;
 use crate::index::sort::{self, SortKey};
-use crate::index::{ATTR_DIR, Bits, Index, NONE, filetime, letters, secs_from};
+use crate::index::{ATTR_DIR, Bits, Index, Meta, NONE, filetime, letters, secs_from};
 
 /// Entries per parallel chunk (a multiple of 64).
 const CHUNK: usize = 1 << 15;
@@ -104,6 +104,8 @@ impl Exts {
 enum Test {
     /// true: see [`Mods::diacritics`].
     Name(By, bool),
+    /// The same for a file's name without its extension, and a folder's whole name.
+    Stem(By, bool),
     Path(Box<PathTest>),
     Ext(Exts),
     Size(u64, u64),
@@ -122,9 +124,9 @@ enum Test {
     Among(Bits),
     Empty,
     Root,
-    /// Duplicates: found over a whole result set at once (the AND they are in, else everything), never per entry;
-    /// inside OR or NOT they are the duplicates among all entries, worked out once.
-    Dupe(Dupe, std::sync::OnceLock<Bits>),
+    /// Duplicates (true: what isn't one): found over a whole result set at once (the AND they are in, else everything),
+    /// never per entry; inside OR or NOT they are the duplicates among all entries, worked out once.
+    Dupe(Same, bool, std::sync::OnceLock<Bits>),
 }
 
 enum Compiled {
@@ -160,6 +162,9 @@ fn compile(idx: &Index, node: &Node) -> Result<Compiled, String> {
                 Leaf::Folder => (Test::Folder, 1),
                 Leaf::File => (Test::File, 1),
                 Leaf::Parent(p) => (Test::Parent(idx.lookup(p)), 0),
+                Leaf::Under(p) => (Test::Among(under(idx, p)), 0),
+                Leaf::In(x) => (Test::Among(within(idx, x, false)?), 0),
+                Leaf::Below(x) => (Test::Among(within(idx, x, true)?), 0),
                 &Leaf::Len(lo, hi, path) => (Test::Len(lo, hi, path), if path { 8 } else { 1 }),
                 &Leaf::Depth(lo, hi) => {
                     let folders = idx.roots.iter().filter(|r| r.path.contains('\\'));
@@ -173,11 +178,61 @@ fn compile(idx: &Index, node: &Node) -> Result<Compiled, String> {
                 }
                 Leaf::Empty => (Test::Empty, 1),
                 Leaf::Root => (Test::Root, 0),
-                &Leaf::Dupe(d) => (Test::Dupe(d, std::sync::OnceLock::new()), 50),
+                &Leaf::Dupe(same, unique) => (Test::Dupe(same, unique, std::sync::OnceLock::new()), 50),
             };
             Compiled::Leaf(test, cost)
         }
     })
+}
+
+/// Everything in the folder `path` and in those in it.
+fn under(idx: &Index, path: &str) -> Bits {
+    let (mut tops, mut found) = (Bits::new(idx.len()), Bits::new(idx.len()));
+    idx.lookup(path).into_iter().for_each(|e| tops.set(e as usize));
+    // (A folder added on its own can be in one that isn't in the index.)
+    let folder = path.replace('/', "\\").to_lowercase() + "\\";
+    for r in idx.roots.iter().filter(|r| folder.len() > 1 && r.path.to_lowercase().starts_with(&folder)) {
+        tops.set(r.entry as usize);
+        found.set(r.entry as usize);
+    }
+    idx.mark_below(&tops, &mut found);
+    found
+}
+
+/// What is directly in the folders that match `x`, or (`deep`) everything below them.
+fn within(idx: &Index, x: &Node, deep: bool) -> Result<Bits, String> {
+    let mut tops = run(idx, x)?;
+    let mut found = Bits::new(idx.len());
+    // A root that is a folder (`E:\Photos\2020`) is one entry, with its whole path for a name: it and the folders it is in
+    // are asked about in an index of their own.
+    for r in idx.roots.iter().filter(|r| r.path.contains('\\') && idx.is_alive(r.entry)) {
+        let mut own = Index::new();
+        let first = r.path.len() - r.path.trim_start_matches('\\').len();
+        let end = r.path[first..].find('\\').map_or(r.path.len(), |i| first + i);
+        let dir = Meta { attr: ATTR_DIR, ..Meta::default() };
+        let mut path = vec![own.add_root(&r.path[..end], dir)];
+        for name in r.path[end..].split('\\').skip(1) {
+            path.push(own.push(path[path.len() - 1], name.as_bytes(), dir));
+        }
+        let hits = run(&own, x)?;
+        let hit: Vec<bool> = path.iter().map(|&e| hits.get(e as usize)).collect();
+        let (itself, above) = hit.split_last().unwrap();
+        tops.put(r.entry as usize, *itself);
+        if if deep { above.contains(&true) } else { above.last() == Some(&true) } {
+            found.set(r.entry as usize);
+            if deep {
+                tops.set(r.entry as usize);
+            }
+        }
+    }
+    if deep {
+        idx.mark_below(&tops, &mut found);
+    } else if tops.iter().nth(1000).is_none() {
+        tops.iter().flat_map(|p| idx.children(p as u32)).for_each(|c| found.set(c as usize));
+    } else {
+        found.or(&par_bits(idx.len(), |e| idx.parent[e] != NONE && tops.get(idx.parent[e] as usize)));
+    }
+    Ok(found)
 }
 
 /// The regular expressions for names among a search's terms, to show what of a name they match.
@@ -222,7 +277,8 @@ fn wildcard_body(text: &str, path: bool) -> String {
 }
 
 /// What finds `text` in a name (or a path), with its wildcards if `wild`: from the start and to the end as asked; where
-/// not, with whole words, only where a word starts or ends (which `(2019)` does by itself; `_` is no part of one).
+/// not, with whole words (or a word's start or end), only where one starts or ends (which `(2019)` does by itself; `_` is no
+/// part of one).
 fn matcher(text: &str, wild: bool, mut start: bool, mut end: bool, m: Mods) -> Result<By, String> {
     if m.regex {
         let single = ["\\A", "\\z", "(?-m"].iter().any(|x| text.contains(x));
@@ -240,8 +296,8 @@ fn matcher(text: &str, wild: bool, mut start: bool, mut end: bool, m: Mods) -> R
     if core.is_empty() && !(start && end) {
         return Ok(By::Any);
     }
-    let word = |c: Option<char>| m.whole_word && !wild && c.is_some_and(char::is_alphanumeric);
-    let (first, last) = (!start && word(core.chars().next()), !end && word(core.chars().last()));
+    let word = |on: bool, c: Option<char>| (on || m.whole_word) && !wild && c.is_some_and(char::is_alphanumeric);
+    let (first, last) = (!start && word(m.prefix, core.chars().next()), !end && word(m.suffix, core.chars().last()));
     if core.contains(['*', '?']) || (!m.case && needs_unicode_fold(core)) {
         let body = if wild { wildcard_body(core, false) } else { regex::escape(core) };
         let before = if start { "^" } else if first { r"(?:^|[^\p{L}\p{N}\n])" } else { "" };
@@ -266,7 +322,7 @@ fn compile_text(t: &Text) -> Result<Compiled, String> {
     if !t.on_path() {
         let by = matcher(&text, wild, starts, ends, m)?;
         let cost = by.cost();
-        return Ok(Compiled::Leaf(Test::Name(by, marks), cost));
+        return Ok(Compiled::Leaf(if t.of == Of::Stem { Test::Stem(by, marks) } else { Test::Name(by, marks) }, cost));
     }
     let path = |parts: Vec<By>, rooted, starts, ends, inside, whole| {
         let cost = match parts.iter().map(By::cost).max() {
@@ -290,7 +346,8 @@ fn compile_text(t: &Text) -> Result<Compiled, String> {
             if core.is_empty() {
                 return Ok(Compiled::All);
             }
-            (text, wild, ends, m.whole_word) = (core.to_string(), false, false, false); // `*text*`: anywhere in the path
+            (text, wild, ends) = (core.to_string(), false, false); // `*text*`: anywhere in the path
+            (m.whole_word, m.prefix, m.suffix) = (false, false, false);
         }
     }
     let at_name = wild && t.kind != TextKind::EndsWith;
@@ -342,13 +399,27 @@ fn attr_has(a: u32, must: u32, not: u32) -> bool {
 /// `marks`: see [`Mods::diacritics`].
 fn name_matches(idx: &Index, by: &By, marks: bool, e: usize) -> bool {
     let (list, i) = idx.names.place(e);
-    let hay = list.hay(i);
-    by.matches(if marks || hay.is_ascii() { hay } else { list.plain.of(i as u32).unwrap_or(hay) })
+    by.matches(searched(list, i, marks))
 }
 
-/// Characters in a name or path.
-fn chars(s: &[u8]) -> u64 {
-    s.iter().filter(|&&b| b & 0xC0 != 0x80).count() as u64
+/// A name of a list the way it is searched for.
+fn searched(list: &List, i: usize, marks: bool) -> &[u8] {
+    let hay = list.hay(i);
+    if marks || hay.is_ascii() { hay } else { list.plain.of(i as u32).unwrap_or(hay) }
+}
+
+/// The length of a name or path as Windows counts: in UTF-16 units, of which an emoji (four bytes here) has two.
+fn units(s: &[u8]) -> u64 {
+    s.iter().map(|&b| (b & 0xC0 != 0x80) as u64 + (b >= 0xF0) as u64).sum()
+}
+
+/// A name, with its `\n` before and after it, without its extension (in `buf`, if it has one).
+fn stem<'a>(hay: &'a [u8], buf: &'a mut Vec<u8>) -> &'a [u8] {
+    let Some(dot) = memchr::memrchr(b'.', hay) else { return hay };
+    buf.clear();
+    buf.extend_from_slice(&hay[..dot]);
+    buf.push(b'\n');
+    buf
 }
 
 /// The entry's path in `buf`, with a `\n` before and after it like a name.
@@ -364,6 +435,11 @@ fn path_hay<'a>(idx: &Index, e: usize, buf: &'a mut Vec<u8>) -> &'a [u8] {
 fn test(idx: &Index, t: &Test, e: usize, buf: &mut Vec<u8>) -> bool {
     match t {
         Test::Name(by, marks) => name_matches(idx, by, *marks, e),
+        Test::Stem(by, marks) if idx.is_dir(e as u32) => name_matches(idx, by, *marks, e),
+        Test::Stem(by, marks) => {
+            let (list, i) = idx.names.place(e);
+            by.matches(stem(searched(list, i, *marks), buf))
+        }
         Test::Path(p) if p.marks => p.whole.matches(path_hay(idx, e, buf)),
         Test::Path(p) => {
             let hay = path_hay(idx, e, buf);
@@ -384,7 +460,7 @@ fn test(idx: &Index, t: &Test, e: usize, buf: &mut Vec<u8>) -> bool {
         Test::File => !idx.is_dir(e as u32),
         &Test::Parent(p) => p.is_some_and(|p| idx.parent[e] == p),
         &Test::Len(lo, hi, path) => {
-            (lo..=hi).contains(&if path { chars(path_hay(idx, e, buf)) - 2 } else { chars(idx.name(e as u32)) })
+            (lo..=hi).contains(&if path { units(path_hay(idx, e, buf)) - 2 } else { units(idx.name(e as u32)) })
         }
         Test::Depth(lo, hi, folders) => {
             let (d, root) = idx.depth(e as u32);
@@ -398,16 +474,39 @@ fn test(idx: &Index, t: &Test, e: usize, buf: &mut Vec<u8>) -> bool {
         Test::Among(b) => b.get(e),
         Test::Empty => idx.is_dir(e as u32) && !idx.has_children(e as u32),
         Test::Root => idx.parent[e] == NONE,
-        Test::Dupe(d, all) => all.get_or_init(|| dupes_within(idx, &idx.alive, *d)).get(e),
+        Test::Dupe(same, unique, all) => all.get_or_init(|| twins(idx, &idx.alive, *same, *unique)).get(e),
     }
 }
 
-/// The entries of `hits` that share their name (or size) with another entry of `hits`, folders apart from files: equal
-/// keys sit next to each other in the key's order, so one pass over the hits in that order finds them.
-pub fn dupes_within(idx: &Index, hits: &Bits, d: Dupe) -> Bits {
+/// The duplicates among `hits`, or those that aren't.
+fn twins(idx: &Index, hits: &Bits, same: Same, unique: bool) -> Bits {
+    let mut found = dupes_within(idx, hits, same);
+    if unique {
+        found.not();
+        found.and(hits);
+        found.and(&idx.alive);
+    }
+    found
+}
+
+/// The entries of `hits` that share all of this with another entry of `hits`, folders apart from files: equal names (or
+/// sizes...) sit next to each other in their order, so one pass over the hits in that order finds them.
+pub fn dupes_within(idx: &Index, hits: &Bits, d: Same) -> Bits {
+    let ext = |e: u32| if idx.is_dir(e) { &b""[..] } else { sort::ext_of(idx.name(e)) };
     let (key, same): (SortKey, &(dyn Fn(u32, u32) -> bool + Sync)) = match d {
-        Dupe::Name => (SortKey::Name, &|a, b| crate::index::eq_fold(idx.name(a), idx.name(b))),
-        Dupe::Size => (SortKey::Size, &|a, b| idx.size(a) == idx.size(b)),
+        Same { name: true, .. } => (SortKey::Name, &|a, b| crate::index::eq_fold(idx.name(a), idx.name(b))),
+        Same { size: true, .. } => (SortKey::Size, &|a, b| idx.size(a) == idx.size(b)),
+        Same { modified: true, .. } => (SortKey::Mtime, &|a, b| idx.mtime[a as usize] == idx.mtime[b as usize]),
+        Same { created: true, .. } => (SortKey::Ctime, &|a, b| idx.ctime[a as usize] == idx.ctime[b as usize]),
+        Same { ext: true, .. } => (SortKey::Ext, &|a, b| crate::index::eq_fold(ext(a), ext(b))),
+        _ => (SortKey::Attr, &|a, b| idx.attr(a) == idx.attr(b)),
+    };
+    // What has to be the same besides. (The same name has the same extension.)
+    let one = |on: bool, v: u64| if on { v } else { 0 };
+    let rest = |e: u32| {
+        let i = e as usize;
+        let numbers = [idx.is_dir(e) as u64, one(d.size, idx.size(e)), one(d.modified, idx.mtime[i] as u64), one(d.created, idx.ctime[i] as u64), one(d.attr, idx.attr(e) as u64)];
+        (numbers, if d.ext && !d.name { crate::index::wtf8_lossy(ext(e)).to_lowercase() } else { String::new() })
     };
     let mut hits = hits.clone();
     hits.and(&idx.alive);
@@ -425,12 +524,9 @@ pub fn dupes_within(idx: &Index, hits: &Bits, d: Dupe) -> Bits {
                 j += 1;
             }
             if j - i > 1 {
-                for dirs in [false, true] {
-                    let group = || (i..j).map(at).filter(|&e| idx.is_dir(e) == dirs);
-                    if group().nth(1).is_some() {
-                        found.extend(group());
-                    }
-                }
+                let mut group: Vec<_> = (i..j).map(at).map(|e| (rest(e), e)).collect();
+                group.sort_unstable();
+                group.chunk_by(|a, b| a.0 == b.0).filter(|twins| twins.len() > 1).for_each(|twins| found.extend(twins.iter().map(|t| t.1)));
             }
             i = j;
         }
@@ -456,8 +552,8 @@ fn one(idx: &Index, c: &Compiled, e: usize, buf: &mut Vec<u8>) -> bool {
 /// of one entry could end up waiting for itself (a worker that waits takes up other entries).
 fn prepare(idx: &Index, c: &Compiled) {
     match c {
-        Compiled::Leaf(Test::Dupe(d, all), _) => {
-            all.get_or_init(|| dupes_within(idx, &idx.alive, *d));
+        Compiled::Leaf(Test::Dupe(same, unique, all), _) => {
+            all.get_or_init(|| twins(idx, &idx.alive, *same, *unique));
         }
         Compiled::Not(x) => prepare(idx, x),
         Compiled::And(v) | Compiled::Or(v) => v.iter().for_each(|x| prepare(idx, x)),
@@ -509,7 +605,7 @@ fn bulk(idx: &Index, c: &Compiled) -> Bits {
             let mut order: Vec<&Compiled> = items.iter().collect();
             order.sort_by_key(|c| cost(c));
             // Duplicates are looked for among what the other terms leave.
-            let dupes: Vec<Dupe> = order.iter().filter_map(|c| if let Compiled::Leaf(Test::Dupe(d, _), _) = c { Some(*d) } else { None }).collect();
+            let dupes: Vec<(Same, bool)> = order.iter().filter_map(|c| if let Compiled::Leaf(Test::Dupe(same, unique, _), _) = c { Some((*same, *unique)) } else { None }).collect();
             order.retain(|c| !matches!(c, Compiled::Leaf(Test::Dupe(..), _)));
             let mut acc: Option<Bits> = None;
             for it in order {
@@ -530,8 +626,8 @@ fn bulk(idx: &Index, c: &Compiled) -> Bits {
                 }
             }
             let mut acc = acc.unwrap_or_else(|| Bits::ones(n));
-            for d in dupes {
-                acc = dupes_within(idx, &acc, d);
+            for (same, unique) in dupes {
+                acc = twins(idx, &acc, same, unique);
             }
             acc
         }
@@ -572,7 +668,17 @@ fn bulk_test(idx: &Index, t: &Test) -> Bits {
             }
             b
         }
-        &Test::Dupe(d, _) => dupes_within(idx, &Bits::ones(n), d),
+        &Test::Dupe(same, unique, _) => twins(idx, &idx.alive, same, unique),
+        Test::Stem(by, marks) => {
+            // Each name as a folder's and as a file's.
+            let stems = |list: &List| par_bits(list.len(), |i| by.matches(stem(searched(list, i, *marks), &mut Vec::new())));
+            let (dirs, mut files) = (idx.with_attr(|a| a & ATTR_DIR != 0), idx.names.spread(&stems(&idx.names.uniq), &stems(&idx.names.tail)));
+            files.and_not(&dirs);
+            let mut found = scan_names(idx, by, *marks);
+            found.and(&dirs);
+            found.or(&files);
+            found
+        }
         &Test::Size(lo, hi) => idx.with_size(lo, hi),
         &Test::Date(field, lo, hi) => {
             let (from, to) = (secs_from(lo), secs_from(hi).min(1 << 32));
@@ -590,7 +696,7 @@ fn bulk_test(idx: &Index, t: &Test) -> Bits {
             retain(&mut b, |e| !idx.is_dir(e as u32));
             b
         }
-        &Test::Len(lo, hi, false) => by_names(idx, |name| (lo..=hi).contains(&chars(name))),
+        &Test::Len(lo, hi, false) => by_names(idx, |name| (lo..=hi).contains(&units(name))),
         other => {
             let folders = matches!(other, Test::Children(..) | Test::Empty); // (are all these are about)
             let mut all = if folders { bulk_test(idx, &Test::Folder) } else { Bits::ones(n) };
@@ -879,12 +985,15 @@ mod tests {
                 r"c:\**\a*", "empty:", "child:index.js", "childcount:>2", "dupe:", "len:1", "depth:2", "size:>3kb", "ww:x", "root:", "folder: src", "path:git", r"src\ index a|b",
                 "dm:<1970", "dm:>=1970", "dc:1970-1-1", "size:<1kb", "size:>4gb", "size:5gb", "size:", "attrib:d", "!folder:", "file:", r"c:\src\a", r"c:\ a", r"d:\s*\", r"startwith:c:\src",
                 r"a c:\src\|d:\", r"!c:\ index", "sizedupe: a", "len:>9", r"e:\photos\2020\a", "regex:c.*src.*js$", r"path:a\src",
+                "stem:src", "stem:a*", "case:stem:Src|stem:uber", "wfn:stem:index", "regex:stem:^.$", "name:a", "parentname:src", "wfn:parentname:a", "ancestorname:sr", "ancestorname:photos", "parentname:2020",
+                r"location:c:\src", "loc:photos", "location:git a", r"location:s*\a", r"ancestor:c:\src", "ancestor:e:/photos", "!ancestor:c: a", "prefix:de", "suffix:ex", "prefix:sr suffix:c", "unique:", "unique: a",
+                "dupe:name;size", "dupe:ext;size a", "dupe:dm;ext", "unique:size;dm", "unique:|src",
             ] {
                 let node = parse(q, Mods::default()).unwrap();
                 let hits = |x: &Index| {
                     let hits = run(x, &node).unwrap();
                     // The same as asking for each entry.
-                    if !q.contains("dupe") {
+                    if !q.contains("dupe:") && !q.contains("unique: ") {
                         let c = compile(x, &node).unwrap();
                         prepare(x, &c);
                         let mut slow = par_bits(x.len(), |e| one(x, &c, e, &mut Vec::new()));
@@ -930,11 +1039,12 @@ mod tests {
             "src", r"src\", r"\src", r"src\a", "c:", r"c:\", r"c:\src", r"c:\src\", r"c:\*\a*", r"c:\**.txt", r"**\a", r"s*c\*.txt", r"d:\", r"photos\", r"e:\photos\2020\a", r"windows\system32", "path:a",
             r"path:src\a", "a/b", "/src/", ".", "..", "", "\"a b\"", "\"", "*", "**", "?", "\u{1F600}", "k", "i", "e",
         ];
-        const MODIFIERS: &[&str] = &["case:", "nocase:", "path:", "nopath:", "ww:", "wfn:", "diacritics:", "regex:", "file:", "folder:", "startwith:", "endwith:"];
+        const MODIFIERS: &[&str] = &["case:", "nocase:", "path:", "nopath:", "ww:", "prefix:", "suffix:", "stem:", "name:", "parentname:", "location:", "wfn:", "diacritics:", "regex:", "file:", "folder:", "startwith:", "endwith:"];
         const FUNCTIONS: &[&str] = &[
             "ext:txt", "ext:", "ext:gz;jpg", "ext:t?t", "ext:tar.gz", "size:>1kb", "size:0", "size:<5kb", "size:1kb..3kb", "size:!=0", "size:>4gb", "dm:<1971", "dm:>=1970", "dm:1970", "dc:1970-1-1", "attrib:d",
             "attrib:!d", "len:5", "len:>6", "len:<3", "path:len:>12", "depth:2", "depth:>2", "empty:", "root:", "child:a.txt", "child:*.txt", "child:ext:jpg", "childcount:>2", "childcount:0", "childfilecount:1",
-            "childfoldercount:>0", r"parent:c:\src", "parent:c:", "dupe:", "sizedupe:", "audio:", "pic:", "doc:a", "video:", "exe:", "zip:",
+            "childfoldercount:>0", r"parent:c:\src", "parent:c:", "dupe:", "sizedupe:", "audio:", "pic:", "doc:a", "video:", "exe:", "zip:", "name:a", "stem:foo", "stem:*o", "stem:a", "parentname:src", "parentname:a*",
+            "ancestorname:src", "ancestorname:photos", r"location:c:\src", "location:a", r"ancestor:c:\src", r"ancestor:e:\", "dupe:name;size", "dupe:ext;size", "dupe:dm", "unique:", "unique:size;ext", "nothing:a",
         ];
         const REGEXES: &[&str] = &["^a", "a$", "^[a-c]", r"\.txt$", "a|b", "^.{3}$", r"\d+", "[^.]*$", r"\Afoo", r"txt\z", "(?i)FOO", ".", "["];
         let mut out = String::new();
@@ -1014,7 +1124,7 @@ mod tests {
                     (Err(a), Err(b)) if a == b => continue, // (a regex that isn't one)
                     (a, b) => panic!("{}: {:?} or {:?}", what(), a.err(), b.err()),
                 };
-                if !q.contains("dupe") {
+                if !q.contains("dupe") && !q.contains("unique") {
                     let c = compile(&x, &node).unwrap();
                     let mut slow = par_bits(x.len(), |e| one(&x, &c, e, &mut Vec::new()));
                     slow.and(&x.alive);
@@ -1094,6 +1204,84 @@ mod tests {
             assert_eq!(find(&x, &format!("{q} file:")), vec![r"C:\first", r"C:\last"], "{q}");
         }
         assert_eq!(find(&x, "dm:<2026-05-01 file:"), vec![r"C:\before", r"C:\none"]);
+    }
+
+    #[test]
+    fn names_of_folders_above() {
+        let mut x = crate::index::Index::new();
+        let c = x.add_root("C:", meta_dir());
+        let work = x.push(c, b"Work", meta_dir());
+        let old = x.push(work, b"Old work", meta_dir());
+        x.push(work, b"plan.txt", meta_file(1, 1));
+        x.push(old, b"plan.old.txt", meta_file(1, 1));
+        x.push(old, b"work.txt", meta_file(1, 1));
+        let nas = x.add_root(r"\\nas\media\Films", meta_dir());
+        x.push(nas, b"Heat.mkv", meta_file(1, 1));
+        let (plan, oldest, own, folder) = (r"C:\Work\plan.txt", r"C:\Work\Old work\plan.old.txt", r"C:\Work\Old work\work.txt", r"C:\Work\Old work");
+        assert_eq!(find(&x, "parentname:work"), [folder, oldest, own, plan]);
+        assert_eq!(find(&x, "wfn:parentname:work"), [folder, plan]);
+        assert_eq!(find(&x, "parentname:*work file:"), [oldest, own, plan]);
+        assert_eq!(find(&x, "case:parentname:work"), [oldest, own]);
+        assert_eq!(find(&x, "ancestorname:old"), [oldest, own]);
+        assert_eq!(find(&x, "wfn:ancestorname:work"), [folder, oldest, own, plan]);
+        assert_eq!(find(&x, r"location:c:\work"), [folder, oldest, own, plan]);
+        assert_eq!(find(&x, r"location:work\old"), [oldest, own]);
+        assert_eq!(find(&x, r"wfn:location:c:\work"), [folder, plan]);
+        assert_eq!(find(&x, r"ancestor:c:\work\"), [folder, oldest, own, plan]);
+        assert_eq!(find(&x, r"ancestor:c:\work\old"), Vec::<String>::new(), "a whole folder");
+        // The folders a root is in, which have no entries.
+        let films = [r"\\nas\media\Films", r"\\nas\media\Films\Heat.mkv"];
+        for q in ["ancestorname:media", r"ancestor:\\NAS\media", r"ancestor:\\nas", r"loc:nas\media"] {
+            assert_eq!(find(&x, q), films, "{q}");
+        }
+        assert_eq!(find(&x, "parentname:media"), [films[0]]);
+        assert_eq!(find(&x, "wfn:parentname:films"), [films[1]]);
+        assert_eq!(find(&x, "wfn:ancestorname:films"), [films[1]]);
+        assert_eq!(find(&x, r"ancestor:\\nas\med"), Vec::<String>::new());
+        // Names alone, also those that look like a path, and with Match path on.
+        assert_eq!(find(&x, "path:name:work"), [r"C:\Work", folder, own]);
+        assert_eq!(find(&x, r"name:c:\"), Vec::<String>::new());
+        assert_eq!(find(&x, "stem:plan.old"), [oldest]);
+        assert_eq!(find(&x, "stem:txt"), Vec::<String>::new());
+        assert_eq!(find(&x, "wfn:stem:work"), [r"C:\Work", own], "a folder has no extension");
+        assert_eq!(find(&x, "endwith:n stem:*n"), Vec::<String>::new());
+        assert_eq!(find(&x, "stem:*n"), [plan]);
+    }
+
+    #[test]
+    fn words_and_lengths() {
+        let mut x = crate::index::Index::new();
+        let r = x.add_root("C:", meta_dir());
+        for n in ["catalog.txt", "bobcat.txt", "cat.txt", "\u{1F600}.md", "\u{e9}\u{65e5}.md"] {
+            x.push(r, n.as_bytes(), meta_file(1, 1));
+        }
+        assert_eq!(find(&x, "prefix:cat"), [r"C:\cat.txt", r"C:\catalog.txt"]);
+        assert_eq!(find(&x, "suffix:cat"), [r"C:\bobcat.txt", r"C:\cat.txt"]);
+        assert_eq!(find(&x, "prefix:suffix:cat"), find(&x, "ww:cat"));
+        assert_eq!(find(&x, "prefix:\u{e9}"), ["C:\\\u{e9}\u{65e5}.md"]);
+        assert_eq!(find(&x, "len:5"), ["C:\\\u{e9}\u{65e5}.md", "C:\\\u{1F600}.md"], "an emoji is two, as Windows counts");
+        assert_eq!(find(&x, "path:len:8"), find(&x, "len:5"));
+    }
+
+    #[test]
+    fn duplicates_by_several_properties() {
+        let mut x = crate::index::Index::new();
+        let r = x.add_root("C:", meta_dir());
+        let (a, b, c) = (x.push(r, b"a", meta_dir()), x.push(r, b"b", meta_dir()), x.push(r, b"c", meta_dir()));
+        for (dir, name, size, date) in [(a, "x.txt", 5, 1), (b, "X.TXT", 5, 2), (c, "x.txt", 6, 1), (a, "y.txt", 5, 1), (b, "z.md", 5, 1), (c, "only.md", 7, 9)] {
+            x.push(dir, name.as_bytes(), meta_file(size, date));
+        }
+        let names = |q: &str| find(&x, &format!("{q} file:")).iter().map(|p| p[3..].to_string()).collect::<Vec<_>>();
+        assert_eq!(names("dupe:"), [r"a\x.txt", r"b\X.TXT", r"c\x.txt"]);
+        assert_eq!(names("dupe:name;size"), [r"a\x.txt", r"b\X.TXT"]);
+        assert_eq!(names("dupe:name;dm"), [r"a\x.txt", r"c\x.txt"]);
+        assert_eq!(names("dupe:name;size;dm"), Vec::<String>::new());
+        assert_eq!(names("dupe:size;ext"), [r"a\x.txt", r"a\y.txt", r"b\X.TXT"]);
+        assert_eq!(names("dupe:ext;dm;size"), [r"a\x.txt", r"a\y.txt"]);
+        assert_eq!(names("unique:"), [r"a\y.txt", r"b\z.md", r"c\only.md"]);
+        assert_eq!(names("unique:size"), [r"c\only.md", r"c\x.txt"]);
+        assert_eq!(names("unique: ext:md size:5"), [r"b\z.md"]);
+        assert_eq!(names("!unique:"), names("dupe:"), "among everything there is, inside a NOT");
     }
 
     #[test]
