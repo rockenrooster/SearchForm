@@ -2255,15 +2255,22 @@ mod tests {
         let s = u.eng.status();
         assert!(s.indexing.is_empty() && s.unread == ["1:"] && u.retry.contains_key("1:") && u.running.is_empty());
         // A watcher goes on, and knows that it missed something.
-        let (times, ended) = (std::cell::Cell::new(0), AtomicBool::new(false));
+        let (times, ended, done) = (std::cell::Cell::new(0), AtomicBool::new(false), AtomicBool::new(false));
         std::thread::scope(|s| {
-            let eng = u.eng.clone();
-            s.spawn(move || (0..200).for_each(|_| (std::thread::sleep(Duration::from_millis(20)), eng.bell.ring()).1)); // (it waits a minute)
-            keep_watching(&u.eng, &ended, |again| {
+            let (eng, done) = (&u.eng, &done);
+            s.spawn(move || {
+                // (It waits a minute, or until this.)
+                while !done.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                    eng.bell.ring();
+                }
+            });
+            keep_watching(eng, &ended, |again| {
                 times.set(times.get() + 1);
                 assert_eq!(again, times.get() > 1);
                 assert!(times.get() == 3, "(a test)");
             });
+            done.store(true, Ordering::Relaxed);
         });
         assert_eq!(times.get(), 3);
         // The updater itself: the window is told, and closing doesn't wait or save.

@@ -251,11 +251,37 @@ pub fn installed() -> bool {
     open_service(SERVICE_QUERY_STATUS).is_some()
 }
 
-/// Installed by an earlier version of SearchForm (its exe is a copy of SearchForm's then; updating SearchForm, which
-/// needs no administrator, can't replace it).
+/// The version in which what the service does last changed. **Whoever changes this file, or what the service calls, sets it
+/// to the next version**: `mft.rs` (reading an MFT, `serve` and the wire format), `scan::list_on_volume` with
+/// `scan::entries`, `journal::path_on_volume`. An installed service from before that is then out of date. Nothing else may
+/// make it so: replacing it takes an administrator's approval each time.
+const CHANGED_IN: [u16; 4] = [0, 1, 0, 3];
+
+/// Installed by a version of SearchForm whose service did less (its exe is a copy of SearchForm's then; updating
+/// SearchForm, which needs no administrator, can't replace it).
 pub fn outdated() -> bool {
-    let (Ok(theirs), Ok(ours)) = (std::fs::read(program_dir().join("SearchFormService.exe")), std::fs::read(win::exe_path())) else { return false };
-    installed() && theirs != ours
+    installed() && file_version(&program_dir().join("SearchFormService.exe")).is_some_and(|v| v < CHANGED_IN)
+}
+
+/// The version in a program's resources, if it has one.
+fn file_version(exe: &std::path::Path) -> Option<[u16; 4]> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW};
+    let (path, all) = (wide(&exe.to_string_lossy()), wide("\\"));
+    // SAFETY: a NUL-terminated path.
+    let size = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), std::ptr::null_mut()) };
+    let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+    let (mut info, mut len) = (std::ptr::null_mut(), 0u32);
+    // SAFETY: a buffer of that size; what is found is inside it.
+    unsafe {
+        if size == 0 || GetFileVersionInfoW(path.as_ptr(), 0, size, buf.as_mut_ptr().cast()) == 0 || VerQueryValueW(buf.as_ptr().cast(), all.as_ptr(), &mut info, &mut len) == 0 {
+            return None;
+        }
+        if info.is_null() || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>() {
+            return None;
+        }
+        let i = (info as *const VS_FIXEDFILEINFO).read_unaligned();
+        Some([(i.dwFileVersionMS >> 16) as u16, i.dwFileVersionMS as u16, (i.dwFileVersionLS >> 16) as u16, i.dwFileVersionLS as u16])
+    }
 }
 
 fn stop_and_wait(svc: SC_HANDLE) {
@@ -399,6 +425,18 @@ pub fn run_elevated(args: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The version of an exe, which says whether an installed service is out of date.
+    #[test]
+    fn the_version_of_an_exe() {
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        assert!(file_version(&system.join("kernel32.dll")).is_some_and(|v| v[0] >= 10));
+        assert_eq!(file_version(&system.join("no such.dll")), None);
+        assert_eq!(file_version(&system.join("drivers").join("etc").join("hosts")), None, "without one");
+        // Part by part, not as text; the one it changed in isn't out of date.
+        let old = |v: [u16; 4]| v < CHANGED_IN;
+        assert!(old([0, 1, 0, 2]) && old([0, 0, 9, 9]) && !old(CHANGED_IN) && !old([0, 1, 0, 10]) && !old([1, 0, 0, 0]));
+    }
 
     /// The service's pipe loop, run in this (unprivileged) test process: requests are framed and answered, a name
     /// that isn't a volume is refused, and a volume that can't be opened comes back as an error, not a hang.

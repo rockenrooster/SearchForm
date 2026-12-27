@@ -54,6 +54,10 @@ the window, tray, service and updater are the binary (`src/main.rs`).
 - Never pass an empty Rust slice's pointer to a Win32 text API (DrawTextW reads it even for length 0): see `draw`.
 - `github.com/rockenrooster/SearchForm` is meant to be public: commits use the GitHub noreply address (release.ps1
   checks). Never commit `keys\`, settings, logs, or screenshots of the owner's files.
+- The installed service counts as out of date only if its version is below `service::CHANGED_IN`. Whoever changes what the
+  service does (`service.rs`; `mft.rs`: reading an MFT, `serve`, the wire format; `scan::list_on_volume` with `entries`;
+  `journal::path_on_volume`) sets that to the next version; otherwise leave it alone: replacing the service asks every
+  user for an administrator's approval.
 - The update signing key: `keys\update-signing-private.pem` (git-ignored, back it up) and the secret
   `SEARCHFORM_UPDATE_SIGNING_PRIVATE_KEY_PEM` of the GitHub environment `release`. Never replace it and never run
   `scripts\new-signing-key.ps1` again. The installer's AppId is permanent too.
