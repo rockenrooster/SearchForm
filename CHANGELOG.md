@@ -43,6 +43,9 @@ New in searches, as in Everything 1.5:
 - `len:` counts as Windows does: an emoji is two characters.
 
 Also fixed:
+- A function at the end of a group works: `<jpg dupe:>|mp4`. It found nothing before, because the `>` was read as part of
+  the function.
+- What you type doesn't wait for a search that the window is just repeating because files have changed.
 - When SearchForm tidied up its index (at most every two hours, or after reading a drive) while files were selected, other
   files could be selected after that. Now none are.
 - A program that asked SearchForm something through Everything's IPC and then hung kept it from answering others, and from
