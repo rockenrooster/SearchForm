@@ -504,15 +504,7 @@ pub fn dupes_within(idx: &Index, hits: &Bits, d: Same) -> Bits {
         Same { ext: true, .. } => (SortKey::Ext, &|a, b| crate::index::eq_fold(ext(a), ext(b))),
         _ => (SortKey::Attr, &|a, b| idx.attr(a) == idx.attr(b)),
     };
-    // (There can be millions: with nothing else to compare, that isn't gathered for each.)
     let alone = [d.name, d.size, d.modified, d.created, d.attr, d.ext].iter().filter(|&&on| on).count() == 1;
-    // What has to be the same besides. (The same name has the same extension.)
-    let one = |on: bool, v: u64| if on { v } else { 0 };
-    let rest = |e: u32| {
-        let i = e as usize;
-        let numbers = [idx.is_dir(e) as u64, one(d.size, idx.size(e)), one(d.modified, idx.mtime[i] as u64), one(d.created, idx.ctime[i] as u64), one(d.attr, idx.attr(e) as u64)];
-        (numbers, if d.ext && !d.name { crate::index::wtf8_lossy(ext(e)).to_lowercase() } else { String::new() })
-    };
     let mut hits = hits.clone();
     hits.and(&idx.alive);
     let ids = sort::ordered(idx, &hits, key, false);
@@ -536,9 +528,7 @@ pub fn dupes_within(idx: &Index, hits: &Bits, d: Same) -> Bits {
                     }
                 }
             } else if j - i > 1 {
-                let mut group: Vec<_> = (i..j).map(at).map(|e| (rest(e), e)).collect();
-                group.sort_unstable();
-                group.chunk_by(|a, b| a.0 == b.0).filter(|twins| twins.len() > 1).for_each(|twins| found.extend(twins.iter().map(|t| t.1)));
+                same_besides(idx, d, (i..j).map(at), &mut found);
             }
             i = j;
         }
@@ -548,6 +538,23 @@ pub fn dupes_within(idx: &Index, hits: &Bits, d: Same) -> Bits {
     let mut out = Bits::new(idx.len());
     found.iter().flatten().for_each(|&e| out.set(e as usize));
     out
+}
+
+/// Those of a group with one thing in common that have the others of `d` in common too. (Apart: a search for one property
+/// goes through millions of groups, and has no use for this.)
+#[inline(never)]
+fn same_besides(idx: &Index, d: Same, group: impl Iterator<Item = u32>, found: &mut Vec<u32>) {
+    let one = |on: bool, v: u64| if on { v } else { 0 };
+    let besides = |e: u32| {
+        let i = e as usize;
+        let numbers = [idx.is_dir(e) as u64, one(d.size, idx.size(e)), one(d.modified, idx.mtime[i] as u64), one(d.created, idx.ctime[i] as u64), one(d.attr, idx.attr(e) as u64)];
+        // (The same name has the same extension.)
+        let ext = if d.ext && !d.name && !idx.is_dir(e) { crate::index::wtf8_lossy(sort::ext_of(idx.name(e))).to_lowercase() } else { String::new() };
+        (numbers, ext)
+    };
+    let mut group: Vec<_> = group.map(|e| (besides(e), e)).collect();
+    group.sort_unstable();
+    group.chunk_by(|a, b| a.0 == b.0).filter(|twins| twins.len() > 1).for_each(|twins| found.extend(twins.iter().map(|t| t.1)));
 }
 
 fn one(idx: &Index, c: &Compiled, e: usize, buf: &mut Vec<u8>) -> bool {
