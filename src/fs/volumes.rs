@@ -229,6 +229,11 @@ pub fn gone(mounts: &Mounts, letter: &str, volume: Option<&str>) -> bool {
     !mounts.iter().any(|(v, m)| volume.is_none_or(|w| w == v) && here(m))
 }
 
+/// Is a volume at this letter (`E:`) for certain?
+pub fn taken(mounts: &Mounts, letter: &str) -> bool {
+    mounts.iter().filter_map(|(_, m)| m.as_ref()).flatten().any(|p| p.trim_end_matches('\\').eq_ignore_ascii_case(letter))
+}
+
 /// The volume at this letter now, as the mount manager names it.
 pub fn volume_at(letter: &str) -> Option<String> {
     let (at, mut name) = (wide(&format!("{letter}\\")), [0u16; 64]);
@@ -352,5 +357,6 @@ mod tests {
         let unsure = vec![("a".to_string(), None), at("b", &["F:\\"])];
         assert!(!gone(&unsure, "E:", Some("a")) && !gone(&unsure, "E:", None));
         assert!(gone(&unsure, "E:", Some("b")));
+        assert!(taken(&mounts, "e:") && taken(&unsure, "F:") && !taken(&mounts, "G:") && !taken(&unsure, "E:"));
     }
 }

@@ -206,13 +206,17 @@ mod tests {
             std::fs::create_dir_all(dir.join("sub")).unwrap();
         }
         let limit = || t0.elapsed() > Duration::from_secs(120);
-        // Over a network (this PC's own, if it lets us) Windows refuses the large one: then it is the small one.
+        // Over a network (this PC's own, if it lets us, and at once: the first connection can take long) Windows refuses the
+        // large one: then it is the small one.
         let share = format!(r"\\localhost\{}$\{}", &root[..1], &root[3..]);
-        if std::fs::metadata(&share).is_ok() {
+        let (reached, there) = std::sync::mpsc::channel();
+        let s2 = share.clone();
+        std::thread::spawn(move || reached.send(std::fs::metadata(s2).is_ok()));
+        if there.recv_timeout(Duration::from_secs(2)) == Ok(true) {
             let started = std::cell::Cell::new(false);
             assert!(watch_with(LARGE, &share, &|| started.get() || limit(), &|_| started.set(true)) && started.get());
         } else {
-            eprintln!("no administrative share: skipped");
+            eprintln!("no administrative share, or it takes too long: skipped");
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!watch(&root, &limit, &|_| {}), "no such folder");

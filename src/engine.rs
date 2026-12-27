@@ -308,8 +308,10 @@ impl Engine {
             .spawn(move || {
                 win::background_thread();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| updater(e2.clone(), rx, opts))).is_err() {
-                    // (Nothing is saved from here on: what it was doing may be done by half.)
+                    // (Nothing is saved from here on: what it was doing may be done by half. Nobody needs to watch.)
                     win::log("the index updater stopped after a panic");
+                    e2.stop.store(true, Ordering::Relaxed);
+                    e2.bell.ring();
                     e2.progress.lock().unwrap_or_else(|p| p.into_inner()).clear();
                     e2.set_status(|s| s.stopped = true);
                 }
@@ -1550,9 +1552,10 @@ impl Updater {
         if let Some(now) = volumes::mounted().filter(|now| *now != self.mounted) {
             self.mounts_changed(now);
         }
-        // A drive the index has that is there, but was locked or busy when it was planned: again once it can be read.
+        // A drive the index has that is there, but was locked or busy when it was planned: again once it can be read. (Or
+        // it is planned by now, but hasn't been looked at: other requests plan as well.)
         let late: Vec<String> = self.eng.read().roots.iter().map(|r| r.path.clone()).filter(|r| is_letter(r) && !self.planned(r) && !volumes::gone(&self.mounted, r, None)).collect();
-        if late.iter().any(|r| volumes::readable(r)) {
+        if late.iter().any(|r| volumes::readable(r)) || self.plans.iter().any(|p| !self.seen.contains_key(&p.path)) {
             self.replan.push(Instant::now());
         }
         let due = |t: &Instant| *t <= Instant::now();
@@ -1576,11 +1579,11 @@ impl Updater {
         self.mounted = now;
         let t = Instant::now();
         self.replan = vec![t, t + Duration::from_secs(120), t + Duration::from_secs(1200)];
-        let gone = |root: &str, v: Option<&str>| volumes::gone(&self.mounted, root, v);
-        let left: Vec<String> = self.seen.iter().filter(|(root, v)| v.as_deref().is_some_and(|v| gone(root, Some(v)))).map(|s| s.0.clone()).collect();
+        let left = self.seen.iter().filter(|(root, v)| v.as_deref().is_some_and(|v| volumes::gone(&self.mounted, root, Some(v))));
+        let left: Vec<String> = left.map(|s| s.0.clone()).collect();
         // Their files stay in the index, but for a drive that is read whole when it comes back anyway, and those at a
         // letter that another drive has now.
-        self.take_out(|r| left.contains(&r.path) && (r.transient || !gone(&r.path, None)));
+        self.take_out(|r| left.contains(&r.path) && (r.transient || volumes::taken(&self.mounted, &r.path)));
         left.iter().for_each(|root| self.leave(root));
     }
 
@@ -1621,9 +1624,12 @@ impl Updater {
             }
         }
         // One that isn't there now may have gone at any moment before, and another drive may have been listed in its place.
+        // The same for a pool's disk: the pool was listed without what is on it.
         let volume = |root: &str| self.seen.get(root).and_then(|v| v.as_deref());
+        let whole = |root: &str| self.plans.iter().filter(|p| p.path == root).flat_map(|p| &p.members).all(|m| scan::stat(m.volume.as_bytes()).is_some());
         for (root, _) in &w.read {
-            if !away.contains(root) && !there(root, volume(root)) {
+            let here = away.contains(root) || (there(root, volume(root)) && whole(root));
+            if !here {
                 away.insert(root.clone());
             }
         }
@@ -2187,7 +2193,10 @@ mod tests {
         u.mounts_changed(unsure);
         assert_eq!((roots(&u).len(), u.watching.len()), (4, 4));
 
-        u.mounts_changed(mounts(&[("e", "4:"), ("f", "5:")]));
+        // They have gone, and it can't say where some other volume is: that isn't one at their letters.
+        let mut now = mounts(&[("e", "4:"), ("f", "5:")]);
+        now.push(("x".into(), None));
+        u.mounts_changed(now);
         u.plans = vec![drive("4:", "e", &[("e", "")])];
         assert_eq!(roots(&u), ["1:", "3:"], "the image is out, and what another drive's letter had");
         assert!(u.watching.is_empty() && u.seen.is_empty() && u.held.is_empty() && !u.replan.is_empty());
@@ -2198,6 +2207,12 @@ mod tests {
         assert!(plans.iter().all(|p| u.meet(p)));
         assert!(u.meet(&drive("3:", "x", &[])), "another drive at the same letter");
         assert!(rx.try_iter().all(|j| matches!(j, Job::Rescan { missed: Some(_), .. })));
+
+        // Planned for another reason, but not looked at yet: that is done now.
+        u.replan.clear();
+        u.plans = vec![drive("6:", "g", &[])];
+        u.look_at_drives();
+        assert!(u.plans.is_empty(), "planned again (this PC has no such drive)");
 
         // What isn't there can be taken out, for good; what is planned can't.
         assert!(!u.on_forget(&["9:".into()]));
@@ -2278,7 +2293,7 @@ mod tests {
         let db = std::env::temp_dir().join(format!("sf-engine-dead-{}.db", std::process::id()));
         let eng = Engine::start(u.opts.clone(), db.clone(), Box::new(move || assert!(!first.swap(false, Ordering::Relaxed), "(a test)")));
         until("it is said", || eng.status().stopped);
-        assert!(eng.status().indexing.is_empty());
+        assert!(eng.status().indexing.is_empty() && eng.stop.load(Ordering::Relaxed));
         eng.shutdown();
         assert!(!db.exists());
     }
@@ -2415,9 +2430,23 @@ mod tests {
         u.look_at_drives();
         u.apply_waiting();
         assert_eq!(state(&u), (3, 300, 0), "looked at now");
+        // A pool that has lost a disk is there, but what it lists isn't all: that doesn't count either.
+        let disk = elsewhere.join("disk");
+        let member = Member { volume: format!(r"{}\", disk.to_string_lossy()), part: String::new(), label: String::new() };
+        u.plans = vec![Plan { path: root.clone(), label: String::new(), volume: None, members: vec![member], sources: Vec::new() }];
+        std::fs::remove_file(dir.join("sub").join("new.txt")).unwrap();
+        dirty(&mut u, 300, 350);
+        assert_eq!(state(&u), (2, 300, 1), "a file gone, for now");
+        std::fs::create_dir_all(&disk).unwrap();
+        std::fs::write(dir.join("sub").join("new.txt"), b"x").unwrap();
+        u.look_at_drives();
+        u.apply_waiting();
+        assert_eq!(state(&u), (3, 350, 0), "it is back with the disk");
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        u.plans.clear();
         // Its files are gone while it is there: that is a change.
         std::fs::remove_dir_all(dir.join("sub")).unwrap();
-        dirty(&mut u, 300, 400);
+        dirty(&mut u, 350, 400);
         assert_eq!(state(&u), (1, 400, 0));
 
         // The same while it is read whole: what was read isn't all of it, and doesn't replace what the index has.
