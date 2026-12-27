@@ -187,7 +187,8 @@ enum Job {
     Dirty { root: String, folders: Vec<String>, fresh: Vec<String>, read: Option<Span> },
     /// A root read whole; `partial`: it, or a pool's disk, couldn't be.
     Indexed { plan: Plan, tree: Tree, sources: Vec<Source>, method: Method, partial: bool },
-    Rescan(String),
+    /// A root to read again. `missed`: because changes were missed until then, not because the user wants it.
+    Rescan { root: String, missed: Option<Instant> },
     Forget(Vec<String>),
     Reconfigure(Options),
     Save,
@@ -270,7 +271,7 @@ impl Engine {
 
     /// Indexes this root again from scratch.
     pub fn rescan(&self, root: &str) {
-        self.send(Job::Rescan(root.to_string()));
+        self.send(Job::Rescan { root: root.to_string(), missed: None });
     }
 
     /// Takes drives that aren't there now (see [`Status::away`]) out of the index, for good. One that is there after all
@@ -562,7 +563,7 @@ fn watch_journal(eng: Arc<Engine>, root: String, (volume, prefix): (String, Stri
             }
         };
         if std::mem::take(&mut missed) {
-            eng.send(Job::Rescan(root.clone()));
+            eng.send(Job::Rescan { root: root.clone(), missed: Some(Instant::now()) });
         }
         loop {
             if over() {
@@ -610,15 +611,13 @@ fn watch_tree(eng: Arc<Engine>, root: String, ended: Arc<AtomicBool>, gap: bool)
     let over = || eng.stop.load(Ordering::Relaxed) || ended.load(Ordering::Relaxed);
     // Watching stopped for a while (an offline share, no access): what changed meanwhile isn't known.
     let gap = std::cell::Cell::new(gap);
+    let missed = || eng.send(Job::Rescan { root: root.clone(), missed: Some(Instant::now()) });
     while !over() {
         let ok = watch::watch(&root, &over, &|c| match c {
-            watch::Change::Started => {
-                if gap.take() {
-                    eng.send(Job::Rescan(root.clone()));
-                }
-            }
+            watch::Change::Started if gap.take() => missed(),
+            watch::Change::Started => {}
             watch::Change::Folders(folders, fresh) => eng.send(Job::Dirty { root: root.clone(), folders, fresh, read: None }),
-            watch::Change::Overflow => eng.send(Job::Rescan(root.clone())),
+            watch::Change::Overflow => missed(),
         });
         if !ok {
             gap.set(true);
@@ -836,15 +835,69 @@ fn maintain_orders(eng: &Engine, force: &[sort::SortKey], stale_for_long: bool) 
     }
 }
 
-fn save(eng: &Engine) -> u64 {
-    maintain_orders(eng, &KEPT, true);
-    let idx = eng.index.read().unwrap_or_else(|p| p.into_inner());
-    let t = Instant::now();
-    match store::save(&idx, &eng.db) {
-        Ok(()) => win::log(&format!("saved the index ({} entries) in {:.1?}; {} MB", idx.live, t.elapsed(), win::private_mb())),
-        Err(e) => win::log(&format!("saving the index failed: {e}")),
+/// The index file: what is in it, and whether it is worth writing again while SearchForm runs.
+struct Saved {
+    /// The index's change count when it was written, and when that was.
+    changes: u64,
+    at: Instant,
+    /// Its roots with journal positions: the next start goes on from those. (It reads any other root again.)
+    roots: HashSet<String>,
+    due: Due,
+}
+
+/// What a read makes of saving.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Due {
+    No,
+    /// The next start would have more to catch up on.
+    Sometime,
+    /// The next start would have to read a whole drive again.
+    Now,
+}
+
+/// The least time between two saves because of a read, unless a crash would cost a whole drive.
+const BETWEEN_SAVES: Duration = Duration::from_secs(15 * 60);
+
+impl Saved {
+    fn new(idx: &Index) -> Saved {
+        Saved { changes: idx.changes, at: Instant::now(), roots: Saved::kept(idx), due: Due::No }
     }
-    idx.changes
+
+    fn kept(idx: &Index) -> HashSet<String> {
+        idx.roots.iter().filter(|r| !r.sources.is_empty()).map(|r| r.path.clone()).collect()
+    }
+
+    /// This root was read. (Without journal positions that is no reason to save: every start reads it.)
+    fn read(&mut self, idx: &Index, root: &str) {
+        if idx.roots.iter().any(|r| r.path == root && !r.sources.is_empty()) {
+            self.due = self.due.max(if self.roots.contains(root) { Due::Sometime } else { Due::Now });
+        }
+    }
+
+    /// Is it time, with the last save this long ago? (While other drives are being read, theirs is waited for.)
+    fn is_due(&self, reading: bool, ago: Duration) -> bool {
+        match self.due {
+            Due::No => false,
+            Due::Now if !reading => true,
+            _ => ago > BETWEEN_SAVES,
+        }
+    }
+
+    fn save(&mut self, eng: &Engine) {
+        maintain_orders(eng, &KEPT, true);
+        let idx = eng.read();
+        let t = Instant::now();
+        match store::save(&idx, &eng.db) {
+            Ok(()) => {
+                win::log(&format!("saved the index ({} entries) in {:.1?}; {} MB", idx.live, t.elapsed(), win::private_mb()));
+                *self = Saved::new(&idx);
+            }
+            Err(e) => {
+                win::log(&format!("saving the index failed: {e}"));
+                (self.at, self.due) = (Instant::now(), self.due.min(Due::Sometime)); // (not over and over)
+            }
+        }
+    }
 }
 
 /// Lays the index out anew once a tenth of it is dead (a drive read again leaves its old copy) or a twentieth is new:
@@ -865,6 +918,12 @@ fn tidy(eng: &Engine) {
 
 /// How often a root that couldn't be read is tried again.
 const RETRY: Duration = Duration::from_secs(300);
+
+/// How long a root isn't read again by itself after it took this long: a drive too busy to be followed would be read
+/// without end.
+fn rest(took: Duration) -> Duration {
+    (took * 20).max(Duration::from_secs(60))
+}
 
 /// How often the index may be laid out anew, and is saved while running if the drives can't be read again in seconds.
 /// If they can (the service is there), once a day is enough: it is also saved at every exit and when Windows shuts
@@ -909,13 +968,18 @@ struct Updater {
     seen: HashMap<String, Option<String>>,
     /// What is watched: root, and journal and folder on its volume (see [`Plan::followed`]). Each ends once this is set.
     watching: HashMap<(String, (String, String)), Arc<AtomicBool>>,
-    /// Roots being read. What changes under them waits in `held`: their old copy, or none, is about to go. So does what
-    /// couldn't be looked at because the drive wasn't there, until it is again.
-    running: BTreeSet<String>,
+    /// Roots being read: since when, and whether by itself, because changes were missed. What changes under them waits in
+    /// `held`: their old copy, or none, is about to go. So does what couldn't be looked at because the drive wasn't there,
+    /// until it is again.
+    running: HashMap<String, (Instant, bool)>,
     held: HashMap<String, Waiting>,
-    /// Roots to read once more when the read under way is in (some of their changes weren't seen meanwhile).
-    again: BTreeSet<String>,
+    /// Roots to read once more when the read under way is in: asked for (None), or changes were missed until then.
+    again: HashMap<String, Option<Instant>>,
+    /// When to try again what couldn't be read.
     retry: HashMap<String, Instant>,
+    /// When the last read because of missed changes ended, how long it took, and when the next one is due (see [`rest`]).
+    own: HashMap<String, (Instant, Duration)>,
+    put_off: HashMap<String, Instant>,
     waiting: Waiting,
     first_waiting: Option<Instant>,
     last_event: Instant,
@@ -934,10 +998,12 @@ impl Updater {
             eng,
             seen: HashMap::new(),
             watching: HashMap::new(),
-            running: BTreeSet::new(),
+            running: HashMap::new(),
             held: HashMap::new(),
-            again: BTreeSet::new(),
+            again: HashMap::new(),
             retry: HashMap::new(),
+            own: HashMap::new(),
+            put_off: HashMap::new(),
             waiting: Waiting::default(),
             first_waiting: None,
             last_event: Instant::now(),
@@ -960,7 +1026,7 @@ impl Updater {
                 self.watch_root(&p, &saved.unwrap_or_default().sources);
                 continue;
             }
-            if self.running.contains(&p.path) && !came {
+            if self.running.contains_key(&p.path) && !came {
                 continue; // its read is under way
             }
             if let Some(r) = saved.filter(|r| !r.sources.is_empty()) {
@@ -974,8 +1040,8 @@ impl Updater {
             // Watched from before it is read, so nothing that happens meanwhile goes unseen.
             let from = journal_positions(&p);
             self.watch_root(&p, &from);
-            if !self.read_root(&p, Some(from)) {
-                self.again.insert(p.path); // (begun before it was away: it may have ended there)
+            if !self.read_root(&p, Some(from), false) {
+                self.again.insert(p.path, None); // (begun before it was away: it may have ended there)
             }
         }
         self.note_away();
@@ -1023,19 +1089,21 @@ impl Updater {
         }
     }
 
-    /// Reads a root in a thread of its own; false if one does already.
-    fn read_root(&mut self, p: &Plan, from: Option<Vec<Source>>) -> bool {
-        if !self.running.insert(p.path.clone()) {
+    /// Reads a root in a thread of its own; false if one does already. `own`: because changes were missed.
+    fn read_root(&mut self, p: &Plan, from: Option<Vec<Source>>, own: bool) -> bool {
+        if self.running.contains_key(&p.path) {
             return false;
         }
+        self.running.insert(p.path.clone(), (Instant::now(), own));
         self.retry.remove(&p.path);
+        self.put_off.remove(&p.path);
         let (eng, p, exclude) = (self.eng.clone(), p.clone(), self.opts.exclude.clone());
         std::thread::spawn(move || index_root(eng, p, exclude, from));
         true
     }
 
     fn on_dirty(&mut self, root: String, folders: Vec<String>, fresh: Vec<String>, read: Option<Span>) {
-        let hold = self.running.contains(&root) || self.held.contains_key(&root);
+        let hold = self.running.contains_key(&root) || self.held.contains_key(&root);
         let to = if hold { self.held.entry(root.clone()).or_default() } else { &mut self.waiting };
         to.folders.extend(folders);
         to.fresh.extend(fresh.iter().map(|f| f.to_lowercase()));
@@ -1046,17 +1114,21 @@ impl Updater {
         self.last_event = Instant::now();
     }
 
-    fn on_indexed(&mut self, plan: Plan, tree: Tree, sources: Vec<Source>, method: Method, partial: bool) {
+    /// A root has been read; true if the index has it now.
+    fn on_indexed(&mut self, plan: Plan, tree: Tree, sources: Vec<Source>, method: Method, partial: bool) -> bool {
         let path = plan.path.clone();
-        self.running.remove(&path);
+        let read = self.running.remove(&path);
         self.eng.progress.lock().unwrap_or_else(|p| p.into_inner()).remove(&path);
         let again = self.again.remove(&path);
         match self.plans.iter().find(|p| p.path == path) {
             Some(p) if p.same_drive(&plan) => {}
-            Some(_) => return self.on_rescan(&path), // another drive by now, or a pool with other disks: that is read
+            Some(_) => {
+                self.on_rescan(&path, None); // another drive by now, or a pool with other disks: that is read
+                return false;
+            }
             None => {
                 self.held.remove(&path); // left out in the options while it was read, or gone
-                return;
+                return false;
             }
         }
         let held = self.held.remove(&path).unwrap_or_default();
@@ -1065,8 +1137,11 @@ impl Updater {
             // An offline share, no access, a drive that went away meanwhile, or a pool without one of its disks.
             win::log(&format!("{path} couldn't be read{}; trying again in {} minutes", if tree.unread() { "" } else { " whole" }, RETRY.as_secs() / 60));
             self.retry.insert(path.clone(), Instant::now() + RETRY);
+        } else if let Some((since, true)) = read {
+            self.own.insert(path.clone(), (Instant::now(), since.elapsed()));
         }
-        if !partial || (plan.pool() && !known && !tree.unread()) {
+        let goes_in = !partial || (plan.pool() && !known && !tree.unread());
+        if goes_in {
             // Part of a pool is better than none, but without journal positions: it is read again at the next start.
             self.install(plan, tree, if partial { Vec::new() } else { sources });
             // Only the orders in use: once the last root is in, the index is laid out anew, which orders it.
@@ -1084,9 +1159,10 @@ impl Updater {
         // Now what changed while it was read.
         self.waiting.add(held);
         self.first_waiting.get_or_insert_with(Instant::now);
-        if again {
-            self.on_rescan(&path);
+        if let Some(missed) = again {
+            self.on_rescan(&path, missed);
         }
+        goes_in
     }
 
     /// Puts a root that was read in the index, in place of its old copy. It is built apart, so that searches wait
@@ -1132,14 +1208,34 @@ impl Updater {
         out.into_iter().map(|r| r.0).collect()
     }
 
-    fn on_rescan(&mut self, root: &str) {
+    /// Reads a root again: at once if it was asked for. If changes were `missed` until then, once it is time, and one more
+    /// such request changes nothing before that.
+    fn on_rescan(&mut self, root: &str, missed: Option<Instant>) {
+        if let Some(until) = missed {
+            if let Some((since, _)) = self.running.get(root) {
+                // (One that began later has seen those.)
+                if *since < until {
+                    self.again.entry(root.to_string()).or_insert(missed);
+                }
+                return;
+            }
+            if let Some(when) = self.own.get(root).map(|(ended, took)| *ended + rest(*took)).filter(|when| *when > Instant::now()) {
+                self.put_off.insert(root.to_string(), when);
+                return;
+            }
+        }
         // A pool may have got a disk since it was planned.
         self.plans = plan(&self.opts);
-        let Some(p) = self.plans.iter().find(|p| p.path.eq_ignore_ascii_case(root)).cloned() else { return };
+        let Some(p) = self.plans.iter().find(|p| p.path.eq_ignore_ascii_case(root)).cloned() else {
+            if self.seen.contains_key(root) {
+                self.put_off.insert(root.to_string(), Instant::now() + RETRY); // (it is only busy)
+            }
+            return;
+        };
         self.meet(&p);
         self.watch_root(&p, &[]);
-        if !self.read_root(&p, None) {
-            self.again.insert(p.path);
+        if !self.read_root(&p, None, missed.is_some()) {
+            self.again.insert(p.path, None);
         }
     }
 
@@ -1161,7 +1257,7 @@ impl Updater {
         if back.iter().any(|x| folder_name(x).is_some()) {
             // They can be anywhere.
             for p in self.plans.clone() {
-                self.on_rescan(&p.path);
+                self.on_rescan(&p.path, None);
             }
         }
     }
@@ -1193,7 +1289,9 @@ impl Updater {
         self.seen.remove(root);
         self.held.remove(root);
         self.again.remove(root);
+        self.own.remove(root);
         self.retry.remove(root);
+        self.put_off.remove(root);
         self.eng.set_status(|s| {
             s.unread.retain(|r| r != root);
             s.methods.retain(|m| m.0 != root);
@@ -1226,7 +1324,7 @@ impl Updater {
             self.start_plans();
         }
         // What waits for a drive that wasn't there.
-        let back: Vec<String> = self.held.keys().filter(|r| !self.running.contains(*r) && there(r, self.seen.get(*r).and_then(|v| v.as_deref()))).cloned().collect();
+        let back: Vec<String> = self.held.keys().filter(|r| !self.running.contains_key(*r) && there(r, self.seen.get(*r).and_then(|v| v.as_deref()))).cloned().collect();
         for w in back.iter().filter_map(|r| self.held.remove(r)) {
             self.waiting.add(w);
             self.first_waiting.get_or_insert_with(Instant::now);
@@ -1247,13 +1345,19 @@ impl Updater {
         left.iter().for_each(|root| self.leave(root));
     }
 
-    fn retry_unread(&mut self) {
-        let due: Vec<String> = self.retry.iter().filter(|(_, t)| **t <= Instant::now()).map(|(p, _)| p.clone()).collect();
-        for path in due {
-            self.retry.remove(&path);
-            if let Some(p) = self.plans.iter().find(|p| p.path == path).cloned() {
-                self.read_root(&p, None);
+    /// Reads the roots whose time has come.
+    fn read_due(&mut self) {
+        let now = Instant::now();
+        let due = |of: &HashMap<String, Instant>| of.iter().filter(|(_, t)| **t <= now).map(|(p, _)| p.clone()).collect::<Vec<_>>();
+        for root in due(&self.retry) {
+            self.retry.remove(&root);
+            if let Some(p) = self.plans.iter().find(|p| p.path == root).cloned() {
+                self.read_root(&p, None, false);
             }
+        }
+        for root in due(&self.put_off) {
+            self.put_off.remove(&root);
+            self.on_rescan(&root, Some(now));
         }
     }
 
@@ -1335,8 +1439,7 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, opts: Options) {
     u.prune();
     u.start_plans();
 
-    let mut saved_changes = eng.read().changes;
-    let mut last_save = Instant::now();
+    let mut saved = Saved::new(&eng.read());
     let mut last_orders = Instant::now();
     let mut last_fold = Instant::now();
     let mut last_look = Instant::now();
@@ -1346,37 +1449,33 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, opts: Options) {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Job::Dirty { root, folders, fresh, read }) => u.on_dirty(root, folders, fresh, read),
             Ok(Job::Indexed { plan, tree, sources, method, partial }) if !stopping => {
-                u.on_indexed(plan, tree, sources, method, partial);
+                let root = plan.path.clone();
+                if u.on_indexed(plan, tree, sources, method, partial) {
+                    saved.read(&eng.read(), &root);
+                }
                 (eng.notify)();
                 if u.running.is_empty() {
                     tidy(&eng);
-                    saved_changes = save(&eng);
-                    last_save = Instant::now();
                 }
             }
             Ok(Job::Indexed { .. }) => {}
-            Ok(Job::Rescan(root)) => u.on_rescan(&root),
+            Ok(Job::Rescan { root, missed }) => u.on_rescan(&root, missed),
             Ok(Job::Reconfigure(new)) => {
                 u.on_reconfigure(new);
                 (eng.notify)();
             }
             Ok(Job::Forget(roots)) => {
                 if u.on_forget(&roots) {
-                    // (At once: they must not be back after a crash.)
-                    saved_changes = save(&eng);
-                    last_save = Instant::now();
+                    saved.save(&eng); // (at once: they must not be back after a crash)
                 }
             }
-            Ok(Job::Save) => {
-                saved_changes = save(&eng);
-                last_save = Instant::now();
-            }
+            Ok(Job::Save) => saved.save(&eng),
             // Changes still waiting are in the journals after the saved positions: the next start reads them.
             Ok(Job::Quit) | Err(RecvTimeoutError::Disconnected) => {
                 eng.stop.store(true, Ordering::Relaxed);
                 win::foreground_thread(); // Setup, or Windows shutting down, waits for this
-                if eng.read().changes != saved_changes {
-                    save(&eng);
+                if eng.read().changes != saved.changes {
+                    saved.save(&eng);
                 }
                 return;
             }
@@ -1405,15 +1504,17 @@ fn updater(eng: Arc<Engine>, rx: Receiver<Job>, opts: Options) {
         if last_look.elapsed() > Duration::from_secs(10) {
             last_look = Instant::now();
             u.look_at_drives();
-            u.retry_unread();
+            u.read_due();
+        }
+        if saved.is_due(!u.running.is_empty(), saved.at.elapsed()) {
+            saved.save(&eng);
         }
         if Instant::now() > next_tidy && u.running.is_empty() {
             next_tidy = Instant::now() + LOOK;
             tidy(&eng);
             let every = if mft::service_there() { DAY } else { LOOK };
-            if last_save.elapsed() > every && eng.read().changes != saved_changes {
-                saved_changes = save(&eng);
-                last_save = Instant::now();
+            if saved.at.elapsed() > every && eng.read().changes != saved.changes {
+                saved.save(&eng);
             }
         }
     }
@@ -1684,7 +1785,7 @@ mod tests {
         // Back: read again without a journal; with one, where the index stopped is asked for.
         assert!(plans.iter().all(|p| u.meet(p)));
         assert!(u.meet(&drive("3:", "x", &[])), "another drive at the same letter");
-        assert!(rx.try_iter().all(|j| matches!(j, Job::Rescan(_))));
+        assert!(rx.try_iter().all(|j| matches!(j, Job::Rescan { missed: Some(_), .. })));
 
         // What isn't there can be taken out, for good; what is planned can't.
         assert!(!u.on_forget(&["9:".into()]));
@@ -1725,6 +1826,97 @@ mod tests {
         u.leave("1:");
         assert!(reads(&mut u, "b"), "back after it was away");
         u.leave("1:");
+    }
+
+    /// A drive too busy to be followed is read again and again by itself, but not without end; one read for the user is
+    /// never put off.
+    #[test]
+    fn missed_changes_are_read_in_time() {
+        assert_eq!((rest(Duration::from_secs(1)), rest(Duration::from_secs(40))), (Duration::from_secs(60), Duration::from_secs(800)));
+        let dir = std::env::temp_dir().join(format!("sf-engine4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+        let (mut u, rx) = idle_updater();
+        u.opts.folders.push(root.clone());
+        let finish = |u: &mut Updater| loop {
+            if let Job::Indexed { plan, tree, sources, method, partial } = rx.recv_timeout(Duration::from_secs(60)).unwrap() {
+                return u.on_indexed(plan, tree, sources, method, partial);
+            }
+        };
+        u.plans = plan(&u.opts);
+        u.start_plans();
+        let missed = || Some(Instant::now());
+        // Changes were missed before the read under way began: it has them. While it is read for the first time: once more
+        // at once. While that goes on: later, once.
+        u.on_rescan(&root, Some(u.running[&root].0));
+        assert!(u.again.is_empty());
+        std::thread::sleep(Duration::from_millis(20));
+        u.on_rescan(&root, missed());
+        assert!(finish(&mut u) && u.running.len() == 1, "read again");
+        std::thread::sleep(Duration::from_millis(20));
+        for _ in 0..5 {
+            u.on_rescan(&root, missed());
+        }
+        assert!(finish(&mut u) && u.running.is_empty());
+        let due = u.put_off[&root];
+        assert!(due > Instant::now() + Duration::from_secs(50));
+        u.on_rescan(&root, missed());
+        u.read_due();
+        assert!(u.running.is_empty() && u.put_off == HashMap::from([(root.clone(), due)]), "still that one");
+        // Known changes are looked at meanwhile.
+        std::fs::write(dir.join("new.txt"), b"x").unwrap();
+        u.on_dirty(root.clone(), vec![root.clone()], Vec::new(), None);
+        u.apply_waiting();
+        assert_eq!(u.eng.read().live, 2);
+        u.on_rescan(&root, None);
+        assert!(u.running.len() == 1 && u.put_off.is_empty(), "asked for: at once, and that covers what was missed");
+        u.on_rescan(&root, None);
+        assert!(finish(&mut u) && u.running.len() == 1, "asked for while it was read: once more at once");
+        assert!(finish(&mut u) && u.running.is_empty() && u.again.is_empty());
+        // Its time has come, but the drive is busy: later. Then it is read.
+        u.own.clear();
+        let folders = std::mem::take(&mut u.opts.folders);
+        u.put_off.insert(root.clone(), Instant::now());
+        u.read_due();
+        assert!(u.running.is_empty() && u.put_off[&root] > Instant::now());
+        u.opts.folders = folders;
+        u.put_off.insert(root.clone(), Instant::now());
+        u.read_due();
+        assert!(u.running.len() == 1 && u.put_off.is_empty());
+        assert!(finish(&mut u));
+        u.leave(&root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_a_read_is_worth_saving_for() {
+        let mut idx = Index::new();
+        for root in ["1:", "2:", "3:"] {
+            idx.add_root(root, Meta::default());
+        }
+        let mut saved = Saved::new(&idx);
+        idx.roots[0].sources.push(source("a", "", 7, 1));
+        let (short, long) = (Duration::from_secs(60), Duration::from_secs(1000));
+        assert!(!saved.is_due(false, long), "nothing was read");
+        // An image that comes and goes: never, however often.
+        saved.read(&idx, "2:");
+        assert!(!saved.is_due(false, long) && !saved.is_due(true, long));
+        // A drive the file doesn't have: at once, but for others that are still being read.
+        saved.read(&idx, "1:");
+        assert!(saved.is_due(false, Duration::ZERO) && !saved.is_due(true, short) && saved.is_due(true, long));
+        // It is in the file now: a quarter of an hour apart.
+        saved = Saved::new(&idx);
+        assert_eq!(saved.roots, HashSet::from(["1:".to_string()]));
+        saved.read(&idx, "1:");
+        saved.read(&idx, "2:");
+        assert!(!saved.is_due(false, short) && saved.is_due(false, long) && saved.is_due(true, long));
+        // One that couldn't be saved isn't tried again at once.
+        idx.roots[2].sources.push(source("c", "", 7, 1));
+        saved.read(&idx, "3:");
+        assert!(saved.is_due(false, short));
+        let (eng, _rx) = Engine::new(std::env::temp_dir().join("sf-no-such-folder:").join("x.db"), Box::new(|| {}));
+        saved.save(&eng);
+        assert!(!saved.is_due(false, short) && saved.is_due(false, long) && !saved.roots.contains("3:"));
     }
 
     /// A drive that goes away while its changes are looked at: they wait, and the index doesn't claim to have them.
