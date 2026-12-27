@@ -10,8 +10,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW, FindNextVolumeW,
-    FindVolumeClose, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
-    GetVolumePathNamesForVolumeNameW, OPEN_EXISTING,
+    FindVolumeClose, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW,
+    OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -223,22 +223,30 @@ pub fn mounted() -> Option<Mounts> {
     whole.then_some(out)
 }
 
+/// Is this letter (`E:`) one of the places where a volume is mounted?
+fn at(mounts: &[String], letter: &str) -> bool {
+    mounts.iter().any(|p| p.trim_end_matches('\\').eq_ignore_ascii_case(letter))
+}
+
 /// Has `volume` (any volume, if None) gone from this letter (`E:`) for certain?
 pub fn gone(mounts: &Mounts, letter: &str, volume: Option<&str>) -> bool {
-    let here = |m: &Option<Vec<String>>| m.as_ref().is_none_or(|m| m.iter().any(|p| p.trim_end_matches('\\').eq_ignore_ascii_case(letter)));
-    !mounts.iter().any(|(v, m)| volume.is_none_or(|w| w == v) && here(m))
+    !mounts.iter().any(|(v, m)| volume.is_none_or(|w| w == v) && m.as_ref().is_none_or(|m| at(m, letter)))
 }
 
 /// Is a volume at this letter (`E:`) for certain?
 pub fn taken(mounts: &Mounts, letter: &str) -> bool {
-    mounts.iter().filter_map(|(_, m)| m.as_ref()).flatten().any(|p| p.trim_end_matches('\\').eq_ignore_ascii_case(letter))
+    mounts.iter().any(|(_, m)| m.as_ref().is_some_and(|m| at(m, letter)))
 }
 
-/// The volume at this letter now, as the mount manager names it.
-pub fn volume_at(letter: &str) -> Option<String> {
-    let (at, mut name) = (wide(&format!("{letter}\\")), [0u16; 64]);
-    // SAFETY: a NUL-terminated path; the buffer and its length.
-    (unsafe { GetVolumeNameForVolumeMountPointW(at.as_ptr(), name.as_mut_ptr(), name.len() as u32) } != 0).then(|| from_wide(&name))
+/// Is this volume at this letter (`E:`) now? (Yes, if Windows can't say.)
+pub fn is_at(volume: &str, letter: &str) -> bool {
+    mounts_of(volume).is_none_or(|m| at(&m, letter))
+}
+
+/// What kind of drive is at this letter (`E:`): `DRIVE_FIXED`... (No disk is woken for that.)
+pub fn drive_type(letter: &str) -> u32 {
+    // SAFETY: a NUL-terminated path.
+    unsafe { GetDriveTypeW(wide(&format!("{letter}\\")).as_ptr()) }
 }
 
 /// Where a volume is mounted: nowhere, if Windows doesn't know it any more; None if it couldn't say.
@@ -340,8 +348,8 @@ mod tests {
         }
         let mounts = mounted().expect("the mount manager's list");
         assert!(!gone(&mounts, "c:", Some(&c.guid)) && !gone(&mounts, "C:", None), "{mounts:?}");
-        assert_eq!(volume_at("C:").as_deref(), Some(c.guid.as_str()));
-        assert_eq!(volume_at("1:"), None);
+        assert!(is_at(&c.guid, "c:") && !is_at(&c.guid, "1:") && !is_at(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\", "C:"));
+        assert_eq!((drive_type("C:"), drive_type("1:")), (DRIVE_FIXED, 1));
     }
 
     /// A drive is only gone if the mount manager says so.

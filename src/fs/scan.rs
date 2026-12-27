@@ -226,15 +226,24 @@ fn own_meta(h: HANDLE) -> Option<Meta> {
 
 /// A file or folder's own size, dates and attributes.
 pub fn stat(path: &[u8]) -> Option<Meta> {
+    details(path).ok()
+}
+
+/// Is there anything at this path? Also if this user may not look at it, which a drive's root folder can be.
+pub fn exists(path: &[u8]) -> bool {
+    details(path).map_or_else(|e| e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32), |_| true)
+}
+
+fn details(path: &[u8]) -> std::io::Result<Meta> {
     use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA};
     let wide = long_path(path);
     let mut d: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
     // SAFETY: NUL-terminated path, struct out-parameter.
     if unsafe { GetFileAttributesExW(wide.as_ptr(), GetFileExInfoStandard, (&mut d as *mut WIN32_FILE_ATTRIBUTE_DATA).cast()) } == 0 {
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
     let ft = |f: windows_sys::Win32::Foundation::FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
-    Some(Meta {
+    Ok(Meta {
         size: (d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64,
         mtime: ft(d.ftLastWriteTime),
         ctime: ft(d.ftCreationTime),
@@ -391,7 +400,7 @@ pub fn walk(root: &[u8], threads: usize, cancel: &AtomicBool, progress: &AtomicU
                                 failed.fetch_add(1, Ordering::Relaxed);
                                 // This one folder, or all of it? (Then the rest needn't be tried: a network that is
                                 // gone can take a minute to say so each time.)
-                                if e.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) && stat(root).is_none() {
+                                if e.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) && !exists(root) {
                                     cut.store(true, Ordering::Relaxed);
                                 }
                                 Listing::default()
@@ -522,6 +531,29 @@ mod tests {
         let (listing, own) = list_folder(format!("{root}\\a").as_bytes(), &mut Vec::new()).unwrap();
         assert_eq!((listing.items.len(), own), (2, stat(format!("{root}\\a").as_bytes())));
         assert!(own.is_some_and(|m| m.attr & ATTR_DIR != 0 && m.mtime != 0 && m.ctime != 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder this user may not look at is there all the same. (A drive's root folder can be one: its files must not be
+    /// taken for gone.)
+    #[test]
+    fn closed_folders_exist() {
+        let dir = std::env::temp_dir().join(format!("sf-closed-{}", std::process::id()));
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        // (Everyone: neither its attributes nor, since they would tell as well, what is in the folder above.)
+        let rights = |f: &std::path::Path, args: &[&str]| {
+            assert!(std::process::Command::new("icacls").arg(f).args(args).output().unwrap().status.success(), "icacls {args:?}");
+        };
+        rights(&inside, &["/deny", "*S-1-1-0:(RA)"]);
+        rights(&dir, &["/deny", "*S-1-1-0:(RD)"]);
+        let path = |f: &std::path::Path| f.to_string_lossy().into_owned().into_bytes();
+        let (seen, there) = (stat(&path(&inside)), exists(&path(&inside)));
+        let gone = exists(&path(&dir.join("gone")));
+        rights(&dir, &["/reset"]);
+        rights(&inside, &["/reset"]);
+        assert_eq!((seen, there, gone), (None, true, false));
+        assert!(stat(&path(&inside)).is_some() && exists(&path(&inside)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

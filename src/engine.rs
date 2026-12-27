@@ -33,6 +33,18 @@ pub struct Options {
     pub removable: bool,
 }
 
+impl Options {
+    /// Is the drive at this letter (`E:`) left out?
+    fn skips(&self, letter: &str) -> bool {
+        self.skip.iter().any(|s| s.trim_end_matches('\\').eq_ignore_ascii_case(letter))
+    }
+
+    /// Is a drive of this type at this letter to be indexed?
+    fn wants(&self, letter: &str, drive_type: u32) -> bool {
+        !self.skips(letter) && (drive_type == DRIVE_FIXED || (self.removable && drive_type == DRIVE_REMOVABLE))
+    }
+}
+
 /// One root to index and how.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -67,12 +79,10 @@ impl Plan {
 pub fn plan(opts: &Options) -> Vec<Plan> {
     let vols = volumes::volumes();
     let pools = volumes::pools(&vols);
-    let skipped = |l: &str| opts.skip.iter().any(|s| s.trim_end_matches('\\').eq_ignore_ascii_case(l));
     let mut out = Vec::new();
     for v in &vols {
         let Some(letter) = v.letter() else { continue };
-        let wanted = v.drive_type == DRIVE_FIXED || (opts.removable && v.drive_type == DRIVE_REMOVABLE);
-        if !wanted || skipped(&letter) || v.fs.is_empty() {
+        if !opts.wants(&letter, v.drive_type) || v.fs.is_empty() {
             continue;
         }
         if v.pool {
@@ -105,6 +115,13 @@ pub fn plan(opts: &Options) -> Vec<Plan> {
         }
     }
     out
+}
+
+/// Plans made `now`, and those of `before` for drives that are missing there but haven't `gone`.
+fn with_busy(mut now: Vec<Plan>, before: &[Plan], gone: impl Fn(&Plan) -> bool) -> Vec<Plan> {
+    let missing: Vec<&Plan> = before.iter().filter(|p| p.volume.is_some() && !now.iter().any(|n| n.path == p.path)).collect();
+    now.extend(missing.into_iter().filter(|p| !gone(p)).cloned());
+    now
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -525,9 +542,9 @@ fn read_volume(volume: &str, part: Option<&str>, walk_path: &str, ntfs: bool, ex
     (t, Method::Folders)
 }
 
-/// Can the drive or folder of a root be read now, and is it still this volume?
+/// Is the drive or folder of a root there now, and is it still this volume?
 fn there(root: &str, volume: Option<&str>) -> bool {
-    scan::stat(format!("{root}\\").as_bytes()).is_some() && volume.is_none_or(|v| volumes::volume_at(root).as_deref() == Some(v))
+    scan::exists(format!("{root}\\").as_bytes()) && volume.is_none_or(|v| volumes::is_at(v, root))
 }
 
 /// What a volume says about its change journal.
@@ -685,6 +702,7 @@ fn watch_journal(eng: Arc<Engine>, root: String, (volume, prefix): (String, Stri
         shows.then(|| format!("{root}{}", String::from_utf8_lossy(&p.as_bytes()[prefix.len()..])))
     };
     let shown = |paths: Vec<String>| paths.iter().filter_map(|p| under(p)).collect::<Vec<_>>();
+    let mut said = false; // (a locked drive stays closed for hours)
     loop {
         let heard = eng.bell.heard();
         if over() {
@@ -697,12 +715,15 @@ fn watch_journal(eng: Arc<Engine>, root: String, (volume, prefix): (String, Stri
                 return watch_tree(eng, root, ended, missed || start.is_some());
             }
             Err(e) => {
-                win::log(&format!("{root} can't open the journal of {volume}: {e:?}"));
+                if !std::mem::replace(&mut said, true) {
+                    win::log(&format!("{root} can't open the journal of {volume}: {e:?}"));
+                }
                 missed |= start.is_none(); // (nothing says what happened until it can be opened)
                 eng.bell.wait(Duration::from_secs(30), heard);
                 continue;
             }
         };
+        said = false;
         let (id, mut usn) = match start.take() {
             Some((id, usn)) if id == j.id && (j.first_usn..=j.next_usn).contains(&usn) => (id, usn),
             s => {
@@ -1217,6 +1238,8 @@ struct Updater {
     /// The volumes at the last look, and when to plan again after they changed.
     mounted: Mounts,
     replan: Vec<Instant>,
+    /// How often that was done because of a drive that can be read but isn't planned (see `look_at_drives`).
+    late: u8,
 }
 
 impl Updater {
@@ -1239,11 +1262,22 @@ impl Updater {
             first_waiting: None,
             last_event: Instant::now(),
             replan: Vec::new(),
+            late: 0,
         }
     }
 
     fn planned(&self, root: &str) -> bool {
         self.plans.iter().any(|p| p.path.eq_ignore_ascii_case(root))
+    }
+
+    /// Plans anew. A drive planned before that can't be asked just now (busy, locked) stays planned as it was, unless
+    /// Windows knows that it has gone: what is read of it, and what changes on it, isn't dropped for that.
+    fn plan_again(&mut self) {
+        let mounts = volumes::mounted();
+        let gone = |p: &Plan| {
+            !self.opts.wants(&p.path, volumes::drive_type(&p.path)) || mounts.as_ref().is_some_and(|m| volumes::gone(m, &p.path, p.volume.as_deref()))
+        };
+        self.plans = with_busy(plan(&self.opts), &self.plans, gone);
     }
 
     /// Reads roots the index doesn't have (or has from a journal that can't bring it up to date) and watches each.
@@ -1260,6 +1294,7 @@ impl Updater {
             if self.running.contains_key(&p.path) && !came {
                 continue; // its read is under way
             }
+            let had: Vec<(String, String)> = saved.iter().flat_map(|r| &r.sources).map(|s| (s.volume.clone(), s.prefix.clone())).collect();
             if let Some(r) = saved.filter(|r| !r.sources.is_empty()) {
                 if !r.pool && !p.pool() && !p.sources.iter().any(|(v, _)| r.sources.iter().any(|s| s.volume == *v)) {
                     // Another drive's files aren't at this letter any more.
@@ -1268,8 +1303,10 @@ impl Updater {
                 // Whatever is saved before this one is read must not pass for current.
                 self.eng.write().roots.iter_mut().filter(|x| x.path == r.path).for_each(|x| x.sources.clear());
             }
-            // Watched from before it is read, so nothing that happens meanwhile goes unseen.
+            // Watched from before it is read, so nothing that happens meanwhile goes unseen. (A volume that had no journal
+            // until now was watched as a folder tree.)
             let from = journal_positions(&p);
+            self.end_watching(|root, x| root == p.path && !x.0.is_empty() && !had.contains(x));
             self.watch_root(&p, &from);
             if !self.read_root(&p, Some(from), false) {
                 self.again.insert(p.path, None); // (begun before it was away: it may have ended there)
@@ -1466,7 +1503,7 @@ impl Updater {
             }
         }
         // A pool may have got a disk since it was planned.
-        self.plans = plan(&self.opts);
+        self.plan_again();
         let Some(p) = self.plans.iter().find(|p| p.path.eq_ignore_ascii_case(root)).cloned() else {
             if self.seen.contains_key(root) {
                 self.put_off.insert(root.to_string(), Instant::now() + RETRY); // (it is only busy)
@@ -1482,7 +1519,7 @@ impl Updater {
 
     fn on_reconfigure(&mut self, new: Options) {
         let old = std::mem::replace(&mut self.opts, new);
-        self.plans = plan(&self.opts);
+        self.plan_again();
         self.prune();
         // Folders excluded from now on go; those no longer excluded are read with the folder above them.
         let out = excluded_entries(&self.eng.read(), self.opts.exclude.iter().filter(|x| !old.exclude.contains(x)));
@@ -1505,7 +1542,7 @@ impl Updater {
 
     /// Takes drives that aren't there out of the index because the window asks for it. True if any was.
     fn on_forget(&mut self, roots: &[String]) -> bool {
-        self.plans = plan(&self.opts);
+        self.plan_again();
         let out = self.take_out(|r| roots.iter().any(|x| x.eq_ignore_ascii_case(&r.path)) && !self.planned(&r.path));
         out.iter().for_each(|root| self.leave(root));
         self.note_away();
@@ -1515,11 +1552,14 @@ impl Updater {
     /// Takes roots out of the index that aren't asked for. A drive that isn't there now (or is locked) keeps its
     /// files, as in Everything, unless it is one that is read whole when it comes back anyway.
     fn prune(&mut self) {
-        let skipped = |l: &str| self.opts.skip.iter().any(|s| s.trim_end_matches('\\').eq_ignore_ascii_case(l));
-        let away = |r: &Root| is_letter(&r.path) && !skipped(&r.path) && !volumes::readable(&r.path);
-        let mut out = self.take_out(|r| !self.planned(&r.path) && (!away(r) || (r.transient && volumes::gone(&self.mounted, &r.path, None))));
-        // (A drive that is planned no more may only be busy: see `look_at_drives`.)
-        out.extend(self.seen.iter().filter(|(root, volume)| !self.planned(root) && (volume.is_none() || skipped(root))).map(|s| s.0.clone()));
+        // One that can be read is of a kind that isn't wanted, or no drive of its own (`subst`, a network): else it has come
+        // just now, or Windows' list of drives wasn't whole, and it is planned a little later (see `look_at_drives`).
+        let other = |r: &Root| {
+            volumes::readable(&r.path) && (!self.opts.wants(&r.path, volumes::drive_type(&r.path)) || volumes::mounted().is_some_and(|m| volumes::gone(&m, &r.path, None)))
+        };
+        let unwanted = |r: &Root| !is_letter(&r.path) || self.opts.skips(&r.path) || (r.transient && volumes::gone(&self.mounted, &r.path, None)) || other(r);
+        let mut out = self.take_out(|r| !self.planned(&r.path) && unwanted(r));
+        out.extend(self.seen.iter().filter(|(root, volume)| !self.planned(root) && (volume.is_none() || self.opts.skips(root))).map(|s| s.0.clone()));
         out.iter().for_each(|root| self.leave(root));
     }
 
@@ -1552,16 +1592,18 @@ impl Updater {
         if let Some(now) = volumes::mounted().filter(|now| *now != self.mounted) {
             self.mounts_changed(now);
         }
-        // A drive the index has that is there, but was locked or busy when it was planned: again once it can be read. (Or
-        // it is planned by now, but hasn't been looked at: other requests plan as well.)
+        // A drive the index has that is there, but was locked or busy when it was planned: again once it can be read (not
+        // for ever, if that doesn't help). Or it is planned by now, but hasn't been looked at: other requests plan as well.
         let late: Vec<String> = self.eng.read().roots.iter().map(|r| r.path.clone()).filter(|r| is_letter(r) && !self.planned(r) && !volumes::gone(&self.mounted, r, None)).collect();
-        if late.iter().any(|r| volumes::readable(r)) || self.plans.iter().any(|p| !self.seen.contains_key(&p.path)) {
+        let late = self.late < 10 && late.iter().any(|r| volumes::readable(r));
+        self.late += late as u8;
+        if late || self.plans.iter().any(|p| !self.seen.contains_key(&p.path)) {
             self.replan.push(Instant::now());
         }
         let due = |t: &Instant| *t <= Instant::now();
         if self.replan.iter().any(due) {
             self.replan.retain(|t| !due(t));
-            self.plans = plan(&self.opts);
+            self.plan_again();
             self.prune();
             self.start_plans();
         }
@@ -1576,7 +1618,7 @@ impl Updater {
     /// Drives came or went: plans again now, and twice more later (a new disk joins its pool a little after it came).
     /// Those that went aren't watched any more, whatever is planned: that misses a drive which is only busy.
     fn mounts_changed(&mut self, now: Mounts) {
-        self.mounted = now;
+        (self.mounted, self.late) = (now, 0);
         let t = Instant::now();
         self.replan = vec![t, t + Duration::from_secs(120), t + Duration::from_secs(1200)];
         let left = self.seen.iter().filter(|(root, v)| v.as_deref().is_some_and(|v| volumes::gone(&self.mounted, root, Some(v))));
@@ -1626,7 +1668,7 @@ impl Updater {
         // One that isn't there now may have gone at any moment before, and another drive may have been listed in its place.
         // The same for a pool's disk: the pool was listed without what is on it.
         let volume = |root: &str| self.seen.get(root).and_then(|v| v.as_deref());
-        let whole = |root: &str| self.plans.iter().filter(|p| p.path == root).flat_map(|p| &p.members).all(|m| scan::stat(m.volume.as_bytes()).is_some());
+        let whole = |root: &str| self.plans.iter().filter(|p| p.path == root).flat_map(|p| &p.members).all(|m| scan::exists(m.volume.as_bytes()));
         for (root, _) in &w.read {
             let here = away.contains(root) || (there(root, volume(root)) && whole(root));
             if !here {
@@ -2226,6 +2268,36 @@ mod tests {
         }
         u.prune();
         assert_eq!(roots(&u), ["1:", "3:"]);
+    }
+
+    /// A drive that Windows can't say anything about for a moment isn't taken for one that isn't wanted: millions of files
+    /// would leave the index, or not get into it.
+    #[test]
+    fn a_busy_drive_stays() {
+        let (a, b, c) = (drive("1:", "a", &[("a", "")]), drive("2:", "b", &[]), drive("3:", "c", &[]));
+        let folder = Plan { path: r"\\nas\media".into(), volume: None, ..a.clone() };
+        let other = drive("2:", "x", &[]);
+        let before = [a.clone(), b.clone(), c, folder.clone()];
+        assert_eq!(with_busy(vec![other.clone()], &before, |p| p.path == "3:"), [other, a], "not a folder that isn't asked for any more");
+        assert_eq!(with_busy(vec![folder.clone(), b.clone()], &[], |_| false), [folder, b]);
+
+        let (mut u, _rx) = idle_updater();
+        for root in ["C:", "1:", r"\\nas\media"] {
+            u.eng.write().add_root(root, Meta::default());
+        }
+        let roots = |u: &Updater| u.eng.read().roots.iter().map(|r| r.path.clone()).collect::<Vec<_>>();
+        // As if the plan had missed C:, which is there, and wanted.
+        u.opts.skip.retain(|l| l != "C:");
+        u.prune();
+        assert_eq!(roots(&u), ["C:", "1:"], "one that is there, and one that is away");
+        u.opts.skip.push("c:".into());
+        u.prune();
+        assert_eq!(roots(&u), ["1:"]);
+        // Removable drives are only wanted if the options say so.
+        let mut opts = Options { skip: vec![r"E:\".into()], ..Default::default() };
+        assert!(opts.wants("C:", DRIVE_FIXED) && !opts.wants("e:", DRIVE_FIXED) && !opts.wants("F:", DRIVE_REMOVABLE) && !opts.wants("F:", volumes::DRIVE_REMOTE));
+        opts.removable = true;
+        assert!(opts.wants("F:", DRIVE_REMOVABLE) && !opts.wants("E:", DRIVE_REMOVABLE) && !opts.wants("F:", volumes::DRIVE_REMOTE));
     }
 
     /// The second drive that comes to a letter was taken for the first, and never read.
